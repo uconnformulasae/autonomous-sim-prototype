@@ -45,6 +45,63 @@ def get_config():
     return CONFIG
 
 
+def get_single_map_config():
+    """@brief Settings for train_map.py: evolve one car to be as fast as possible on ONE track.
+
+    @return dict Settings keyed by name:
+        - map: the track to master (a name from start_poses.csv)
+        - n: cars per generation (elites included)
+        - elites: best cars kept unchanged as parents; they are not re-raced (the sim is deterministic)
+        - sigma: starting std of the mutation noise
+        - sigma_min / sigma_max: bounds the adaptive sigma stays within
+        - sigma_grow: sigma is multiplied by this after a generation that beats the best ever
+        - sigma_decay: ... and by this after one that does not (smaller steps to fine-tune)
+        - sigma_spread: each child's noise is sigma * exp(sigma_spread * N(0, 1)), so every
+          generation tries both small and large steps (0: all children use sigma)
+        - stagnation_reset: generations without a new best before sigma jumps back to `sigma`
+        - mutation_rate: fraction of weights that get noise in each child
+        - crossover_rate: fraction of children that mix weights from two elites first
+        - max_time: sim seconds per race
+        - score_metric: 'race_score' (pure speed, crash penalty) or 'score' (general driving)
+        - seed: seed for gen-0 nets and all mutation noise
+        - load: weights .npz to start from, e.g. a generalist from run.py (None: random nets)
+        - max_gens: stop after this many generations (None: run until Ctrl+C or max_minutes)
+        - max_minutes: stop after this much wall time (None: no limit)
+        - clip_every: record the best run (trajectory + PNG) at most every this many generations
+        - gif: render the best run to best_run.gif when training stops
+        - clip_fps / clip_speed / clip_width: GIF frames per second, playback speed, width in px
+        - workers: worker processes (0: 75% of CPU threads)
+        - show: play the best run in the sim window when training stops
+    """
+    return {
+        'map': 'Budapest',
+        'n': 300,
+        'elites': 10,
+        'sigma': 0.05,
+        'sigma_min': 0.002,
+        'sigma_max': 0.3,
+        'sigma_grow': 1.1,
+        'sigma_decay': 0.97,
+        'sigma_spread': 0.7,
+        'stagnation_reset': 80,
+        'mutation_rate': 1.0,
+        'crossover_rate': 0.0,
+        'max_time': 60.0,
+        'score_metric': 'race_score',
+        'seed': 0,
+        'load': None,
+        'max_gens': None,
+        'max_minutes': None,
+        'clip_every': 10,
+        'gif': True,
+        'clip_fps': 20,
+        'clip_speed': 2.0,
+        'clip_width': 800,
+        'workers': 0,
+        'show': False,
+    }
+
+
 def get_grid():
     """@brief Values that `python run.py --grid` tries for each setting.
 

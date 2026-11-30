@@ -136,6 +136,41 @@ Closing the window ends the visuals; the remaining tracks are still scored witho
 
 A typical workflow is: grid search, copy the best settings into `config.py`, train, replay `best.npz` with `--val` to check it generalises, then `--resume` to train further.
 
+### 6. Master a single track
+
+`train_map.py` is the specialist counterpart to `run.py`: it races one track over and over, as many generations as fast as it can, to make the car as fast as possible on that track alone. Settings live in `get_single_map_config()` in `config.py`.
+
+```
+python genetic_sim/train_map.py                                          # config map, until Ctrl+C
+python genetic_sim/train_map.py --map Monza --minutes 30                 # or --gens 500
+python genetic_sim/train_map.py --load genetic_sim/runs/genetic_<timestamp>/best.npz   # specialise a generalist
+python genetic_sim/train_map.py --resume genetic_sim/runs/single_Budapest_<timestamp>  # continue exactly
+```
+
+Each generation keeps the best `elites` cars unchanged (they are not raced again: the sim is deterministic, so their scores are already known) and races `n - elites` children bred from them. Each child gets its own noise size around an adaptive `sigma`, which grows after a new best and shrinks otherwise to fine-tune, and resets after `stagnation_reset` generations without progress.
+
+Everything is saved after every generation in `genetic_sim/runs/single_<map>_<timestamp>/`, so Ctrl+C loses at most the generation in progress:
+
+| File | Contents |
+|---|---|
+| `checkpoint.npz` | Full training state (elites, scores, sigma, generation, RNG). `--resume` continues bit-for-bit as if never stopped |
+| `best.npz` | Best car ever, in the usual weights format (works with `replay.py`, `testing_env.py --load`, `load`) |
+| `best_stats.json` | Its score, crash, laps, lap times, distance, speeds and the generation it appeared in |
+| `best_run.npz` | Replayable clip of its run: pose, speed and commands at every step |
+| `best_run.png` / `best_run.gif` | Picture / animation of that run, trail coloured by speed (GIF written when training stops) |
+| `history.csv` | One row per generation: best, means, crash rate, sigma, races per second |
+| `improvements.csv`, `improvements/` | Every new best ever, with its weights |
+| `summary.json` | Totals for the run, written when training stops |
+
+Watch a clip with `clip.py` (no physics needed, it replays the recorded poses):
+
+```
+python genetic_sim/clip.py genetic_sim/runs/single_Budapest_<timestamp>/best_run.npz             # sim window
+python genetic_sim/clip.py genetic_sim/runs/single_Budapest_<timestamp>/best_run.npz --speed 3
+python genetic_sim/clip.py genetic_sim/runs/single_Budapest_<timestamp>/best_run.npz --gif out.gif
+python genetic_sim/clip.py genetic_sim/runs/genetic_<timestamp>/best.npz --track Budapest          # record from any weights
+```
+
 ## Documentation
 
 ### Read Write-ups
