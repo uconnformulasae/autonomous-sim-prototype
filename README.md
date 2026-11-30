@@ -151,7 +151,12 @@ Each generation keeps the best `elites` cars unchanged (they are not raced again
 
 Each generation's line shows the **speed factor**: simulated driving time (every car's race time, summed) divided by wall time, e.g. `x2,400 realtime` means 2,400 seconds of driving were simulated per real second. The running average and total hours driven are shown next to it, and logged in `history.csv` and `summary.json`. `run.py` prints the same factor.
 
-Training races run in `fast_sim.py`, which steps every car in one compiled loop instead of the gym's per-car Python loop. It reuses the gym's own physics and LiDAR functions, and its results are bit-identical to the gym env (`python genetic_sim/fast_sim.py` checks this and prints the speedup). Rendering still uses the gym env. To compare against the gym env, set `USE_FAST_SIM = False` in `parallel.py`.
+**Fast sim.** Training races (`train_map.py` and `run.py`) run in `fast_sim.py`, which steps every car in one compiled loop instead of the gym's per-car Python loop, typically 3–10x faster. It calls the gym's own compiled physics and LiDAR functions and reproduces the gym env bit for bit. Two safeguards keep it trustworthy:
+
+- `python genetic_sim/fast_sim.py --verify` runs the gym env and the fast sim side by side. It compares every observation field (scans, poses, speeds, yaw rates, collisions, lap counts, lap times) and the done flag at every step. The cars include scripted ones that complete several laps, cars that crash, and random nets, and whole `race()` results are compared too. On success it records a fingerprint of the gym code in `genetic_sim/fast_sim_verified.json` (keep that file in git).
+- Before training, both scripts check that fingerprint, then run a quick side-by-side check on the training track on your machine (a few seconds). If the gym code has changed or anything differs, training uses the gym env and prints why. The first line of output says which sim is in use (`Sim: fast ...` or `Sim: GYM ENV ...`), and `summary.json` records it.
+
+After editing anything in `gym/f110_gym` or the env setup in `testing_env.py`, run `--verify` again; until then training uses the slower gym env. Rendering always uses the gym env.
 
 Everything is saved after every generation in `genetic_sim/runs/single_<map>_<timestamp>/`, so Ctrl+C loses at most the generation in progress:
 

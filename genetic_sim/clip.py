@@ -43,7 +43,7 @@ from testing_env import TIMESTEP, best_from_saved, is_window_closed, make_ghost_
 
 # ----------------------------------------------------------------------------- recording
 
-def record_run(params, hidden, track, all_tracks, max_steps, env=None):
+def record_run(params, hidden, track, all_tracks, max_steps, env=None, fast=False):
     """@brief Drive one car on one track and record every step.
 
     Mirrors testing_env.race() step for step (same reset, planner, scorer and
@@ -54,12 +54,13 @@ def record_run(params, hidden, track, all_tracks, max_steps, env=None):
     @param track      Track name.
     @param all_tracks Result of load_tracks().
     @param max_steps  Step limit.
-    @param env        Optional 1-car env from make_fast_env() for this track, to reuse.
+    @param env        Optional 1-car env for this track, to reuse.
+    @param fast       Build the env with fast_sim (bit-identical to the gym env) when env is None.
     @return tuple (clip dict, result dict, env).
     """
     map_path, start_pose = all_tracks[track]
     if env is None:
-        env = make_fast_env(map_path, 1)  # bit-identical to the gym env, much faster
+        env = make_fast_env(map_path, 1) if fast else make_ghost_env(map_path, 1)
     c = NNController(hidden=hidden)
     c.net.set_params(params)
 

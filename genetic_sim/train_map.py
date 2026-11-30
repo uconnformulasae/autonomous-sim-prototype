@@ -69,6 +69,7 @@ import numpy as np
 
 from clip import record_run, render_gif, save_clip, play
 from config import get_single_map_config
+from fast_sim import check_before_training
 from nn_controller import HERE, NNController, load_tracks
 from parallel import Racer
 from testing_env import TIMESTEP, load_population, make_population, write_population
@@ -251,6 +252,8 @@ class ClipRecorder:
     def __init__(self, run_dir, args, all_tracks):
         self.run_dir, self.args, self.all_tracks = run_dir, args, all_tracks
         self.env = None
+        self.fast = False           # record with the same sim training uses (set in main)
+        self.sim = 'gym env'
         self.recorded_gen = None   # generation of the best car last recorded
         self.last_gen = -10 ** 9   # generation a clip was last recorded at
 
@@ -265,7 +268,7 @@ class ClipRecorder:
         """
         args = self.args
         clip, result, self.env = record_run(state.elites[0], state.hidden, args.map, self.all_tracks,
-                                            int(args.max_time / TIMESTEP), self.env)
+                                            int(args.max_time / TIMESTEP), self.env, fast=self.fast)
         expected = float(state.fitness[0])
         if abs(result[args.score_metric] - expected) > 1e-6 * max(1.0, abs(expected)):
             print(f'WARNING: the recorded run scored {result[args.score_metric]} but training saw {expected}; '
@@ -400,7 +403,7 @@ def finish(run_dir, args, state, recorder):
                'simulated_drive_hours': round(state.sim_seconds / 3600, 3),
                'avg_speed_factor': round(state.sim_seconds / max(state.wall, 1e-9), 1),
                'best_generation': state.best_gen, 'best_fitness': float(state.fitness[0]),
-               'score_metric': args.score_metric, 'final_sigma': state.sigma,
+               'score_metric': args.score_metric, 'final_sigma': state.sigma, 'sim': recorder.sim,
                'best_result': result or state.results[0]}
     write_json(os.path.join(run_dir, 'summary.json'), summary)
     b = summary['best_result']
@@ -495,7 +498,9 @@ def main():
                                      ([f'{args.max_minutes:g} minutes'] if args.max_minutes else []) +
                                      ['Ctrl+C']))
     try:
-        with Racer(args.workers, args.n) as racer:
+        fast = check_before_training([args.map], all_tracks)
+        recorder.fast, recorder.sim = fast, 'fast sim (verified)' if fast else 'gym env'
+        with Racer(args.workers, args.n, fast=fast) as racer:
             print(f'{racer.describe(args.n - args.elites, 1)}\n')
             state = train(racer, args, run_dir, state, all_tracks, recorder)
     except KeyboardInterrupt:

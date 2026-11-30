@@ -20,16 +20,13 @@ from multiprocessing import Pool
 
 import numpy as np
 
-from fast_sim import make_fast_env
+from fast_sim import clear_cache, make_fast_env
 from nn_controller import NNController
 from testing_env import make_ghost_env, race
 
-## Race in fast_sim.FastGhostEnv (all cars stepped in one compiled loop) instead of the
-## gym env. Results are bit-identical (python fast_sim.py checks); set False to compare.
-USE_FAST_SIM = True
-
 # Each worker process keeps its envs between calls so a track's map is only
-# loaded once per key. The cache is dropped when the key changes.
+# loaded once per key. The cache (and fast_sim's per-map templates) is dropped
+# when the key changes, so only the current tracks' maps stay in memory.
 _envs = {}
 _envs_key = None
 
@@ -43,18 +40,20 @@ def _quiet_worker():
 def _race_track(job):
     """@brief Race a chunk of the population on one track. Runs in a worker process.
 
-    @param job Tuple (key, track, lo, map_path, start_pose, params, hidden, max_steps).
+    @param job Tuple (key, track, lo, map_path, start_pose, params, hidden, max_steps, fast).
+               fast: race in fast_sim.FastGhostEnv instead of the gym env.
     @return tuple (track, lo, results).
     """
     global _envs_key
-    key, track, lo, map_path, start_pose, params, hidden, max_steps = job
+    key, track, lo, map_path, start_pose, params, hidden, max_steps, fast = job
     if key != _envs_key:
         _envs.clear()
+        clear_cache()
         _envs_key = key
     n = len(params)
-    if (map_path, n) not in _envs:
-        _envs[(map_path, n)] = (make_fast_env if USE_FAST_SIM else make_ghost_env)(map_path, n)
-    env = _envs[(map_path, n)]
+    if (map_path, n, fast) not in _envs:
+        _envs[(map_path, n, fast)] = (make_fast_env if fast else make_ghost_env)(map_path, n)
+    env = _envs[(map_path, n, fast)]
 
     controllers = []
     for p in params:
@@ -85,13 +84,17 @@ def split_jobs(n_cars, n_tracks, workers):
 class Racer:
     """@brief A pool of worker processes that races populations on tracks."""
 
-    def __init__(self, workers, max_races):
+    def __init__(self, workers, max_races, fast=False):
         """@brief Start the worker processes.
 
         @param workers   Requested worker count (0: 75% of the CPU threads).
         @param max_races Most car-races a single race() call will have (cars x tracks);
                          more workers than this would only sit idle.
+        @param fast      Race in fast_sim.FastGhostEnv (bit-identical, much faster). Callers
+                         should pass fast_sim.check_before_training()'s answer.
         """
+        ## Whether races use the fast sim.
+        self.fast = bool(fast)
         default = max(1, (os.cpu_count() or 1) * 3 // 4)
         ## Number of worker processes.
         self.workers = min(workers or default, max_races)
@@ -106,7 +109,7 @@ class Racer:
         """
         workers = min(self.workers, n_cars * n_tracks)
         slices = split_jobs(n_cars, n_tracks, workers)
-        return (f'{workers} worker processes: {n_cars} cars x {n_tracks} tracks = {n_cars * n_tracks} '
+        return (f'{"fast sim" if self.fast else "gym env"}, {workers} worker processes: {n_cars} cars x {n_tracks} tracks = {n_cars * n_tracks} '
                 f'car-races per generation, as {len(slices) * n_tracks} jobs of up to '
                 f'{max(hi - lo for lo, hi in slices)} cars')
 
@@ -123,7 +126,7 @@ class Racer:
         @return dict {track: [result dict per car]}.
         """
         workers = min(self.workers, len(params) * len(tracks))
-        jobs = [(key, t, lo, *all_tracks[t], params[lo:hi], hidden, max_steps)
+        jobs = [(key, t, lo, *all_tracks[t], params[lo:hi], hidden, max_steps, self.fast)
                 for t in tracks for lo, hi in split_jobs(len(params), len(tracks), workers)]
         per_track = {t: [None] * len(params) for t in tracks}
         for t, lo, results in self._pool.imap_unordered(_race_track, jobs):

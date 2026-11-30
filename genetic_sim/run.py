@@ -80,6 +80,7 @@ for _var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
 import numpy as np
 
 from config import get_config, get_grid
+from fast_sim import check_before_training
 from nn_controller import HERE, NNController, load_tracks
 from parallel import Racer
 from scoring import combine_scores
@@ -586,7 +587,8 @@ def main():
         max_races = args.n * args.tracks_per_group
 
     try:
-        with Racer(args.workers, max_races) as racer:
+        fast = check_before_training(track_names, all_tracks)
+        with Racer(args.workers, max_races, fast=fast) as racer:
             if use_grid:
                 grid_search(racer, base, grid, track_names, all_tracks)
                 return
