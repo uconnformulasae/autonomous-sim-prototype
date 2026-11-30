@@ -1,0 +1,24 @@
+{
+  "n": 500,
+  "gens_per_group": 3,
+  "tracks_per_group": 2,
+  "cycles": 6,
+  "sigma": 0.05,
+  "mutation_rate": 1.0,
+  "max_time": 60.0,
+  "seed": 0,
+  "tracks": null,
+  "test_tracks": [
+    "YasMarina",
+    "Zandvoort"
+  ],
+  "val_tracks": [
+    "Monza",
+    "Spielberg"
+  ],
+  "score_metric": "race_score",
+  "shuffle_tracks": false,
+  "load": null,
+  "show_track": null,
+  "workers": 0
+}

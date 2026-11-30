@@ -1,0 +1,29 @@
+{
+  "track_order": [
+    "Austin",
+    "BrandsHatch",
+    "Budapest",
+    "Catalunya",
+    "Hockenheim",
+    "IMS",
+    "Melbourne",
+    "Mexico City",
+    "Montreal",
+    "MoscowRaceway",
+    "Nuerburgring",
+    "Oschersleben",
+    "Sakhir",
+    "SaoPaulo",
+    "Sepang",
+    "Shanghai",
+    "Silverstone",
+    "Sochi",
+    "Spa"
+  ],
+  "groups": 10,
+  "total_generations": 180,
+  "hidden": [
+    64,
+    64
+  ]
+}

@@ -11,4 +11,3 @@ docs/_build/
 flycheck_*
 
 gym_env/
-runs/
