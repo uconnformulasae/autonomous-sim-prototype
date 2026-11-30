@@ -11,4 +11,5 @@ docs/_build/
 flycheck_*
 
 gym_env/
+.venv/
 runs/
