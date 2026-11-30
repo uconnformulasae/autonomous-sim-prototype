@@ -271,7 +271,8 @@ def csv_headers(k):
         'test.csv': ['cycle', 'gen', 'track', 'score', 'crashed', 'sim_time_s',
                      'distance_m', 'median_speed_mps', 'laps'],
         'history.csv': ['gen', 'group', 'tracks', 'best_car', 'best_score', 'mean_score',
-                        'best_track_scores', 'best_laps', 'best_crashes', 'wall_time_s'],
+                        'best_track_scores', 'best_laps', 'best_crashes', 'wall_time_s', 'sim_s',
+                        'speed_factor'],
         'generations.csv': ['gen', 'car', 'geom_mean'] + [f'track{i}' for i in range(k)] +
                            [f'score{i}' for i in range(k)] + [f'crashed{i}' for i in range(k)],
     }
@@ -338,11 +339,13 @@ def log_generation(run_dir, gen, group, tracks, per_track, scores, geom_mean, be
     @param wall      Wall-clock seconds the generation took.
     """
     best_runs = [per_track[t][best] for t in tracks]
+    # driving time simulated this generation (every car, every track) over wall time
+    sim_s = sum(r['sim_time_s'] for t in tracks for r in per_track[t])
     print(f'gen {gen:4d}  [{", ".join(tracks)}]  best car {best:3d}  geom_mean {geom_mean[best]:8.1f}  '
           f'(mean {geom_mean.mean():7.1f})  per track: '
           + '  '.join(f'{s:7.1f}{"x" if r["crashed"] else " "}'
                       for s, r in zip(scores[:, best], best_runs))
-          + f'  {wall:5.1f}s')
+          + f'  {wall:5.1f}s  x{sim_s / wall:,.0f} realtime')
 
     k = len(tracks)
     append_csv(run_dir, 'history.csv', k, [[
@@ -350,7 +353,7 @@ def log_generation(run_dir, gen, group, tracks, per_track, scores, geom_mean, be
         '|'.join(f'{s:.3f}' for s in scores[:, best]),
         '|'.join(str(r['laps']) for r in best_runs),
         '|'.join(str(int(r['crashed'])) for r in best_runs),
-        round(wall, 2)]])
+        round(wall, 2), round(sim_s, 2), round(sim_s / wall, 1)]])
     append_csv(run_dir, 'generations.csv', k, (
         [gen, car, round(geom_mean[car], 3)] + tracks +
         [round(s, 3) for s in scores[:, car]] +

@@ -75,7 +75,8 @@ from testing_env import TIMESTEP, load_population, make_population, write_popula
 
 HISTORY_HEADER = ['gen', 'best_ever', 'gen_best', 'elite_mean', 'pop_mean', 'pop_median', 'crash_rate',
                   'sigma', 'best_laps', 'best_distance_m', 'best_sim_time_s', 'best_crashed',
-                  'best_median_speed_mps', 'races', 'wall_s', 'races_per_s', 'improved']
+                  'best_median_speed_mps', 'races', 'wall_s', 'races_per_s', 'sim_s', 'speed_factor',
+                  'total_drive_h', 'avg_speed_factor', 'improved']
 IMPROVE_HEADER = ['gen', 'fitness', 'laps', 'distance_m', 'sim_time_s', 'crashed', 'median_speed_mps',
                   'sigma', 'elapsed_s']
 
@@ -102,6 +103,7 @@ class State:
         self.best_gen = 0             # generation the current best was found in
         self.races = 0                # car-races run so far
         self.wall = 0.0               # training seconds so far (over all sessions)
+        self.sim_seconds = 0.0        # simulated driving seconds so far, summed over every car raced
 
     def save(self, path):
         """@brief Write the state atomically."""
@@ -111,7 +113,7 @@ class State:
         np.savez(tmp, elites=self.elites, fitness=self.fitness, results=json.dumps(self.results),
                  sigma=self.sigma, rng=json.dumps(self.rng.bit_generator.state), layer_sizes=layer_sizes,
                  gen=self.gen, stagnant=self.stagnant, best_gen=self.best_gen, races=self.races,
-                 wall=self.wall)
+                 wall=self.wall, sim_seconds=self.sim_seconds)
         os.replace(tmp, path)
 
     @classmethod
@@ -124,6 +126,7 @@ class State:
                 d['layer_sizes'][1:-1])
         s.gen, s.stagnant, s.best_gen = int(d['gen']), int(d['stagnant']), int(d['best_gen'])
         s.races, s.wall = int(d['races']), float(d['wall'])
+        s.sim_seconds = float(d['sim_seconds']) if 'sim_seconds' in d.files else 0.0
         return s
 
 
@@ -282,21 +285,28 @@ class ClipRecorder:
 
 # ----------------------------------------------------------------------------- training loop
 
-def log_generation(run_dir, state, pop_fit, pop_res, improved, races, wall):
-    """@brief Print the generation's line and append it to history.csv."""
+def log_generation(run_dir, state, pop_fit, pop_res, improved, races, wall, sim_s):
+    """@brief Print the generation's line and append it to history.csv.
+
+    The speed factor is simulated driving time over wall time: every car's race
+    time (up to its crash or max_time) summed, divided by the generation's wall
+    time. x1000 means 1000 seconds of driving were simulated per real second.
+    """
     b = state.results[0]
     crash_rate = float(np.mean([r['crashed'] for r in pop_res]))
     gen_best = float(pop_fit.max())
     print(f'gen {state.gen:5d}  best {state.fitness[0]:9.1f}{"*" if improved else " "} (gen {state.best_gen})  '
           f'this gen {gen_best:9.1f}  mean {pop_fit.mean():9.1f}  crash {crash_rate:4.0%}  '
           f'sigma {state.sigma:.4f}  | best: {"crash" if b["crashed"] else "ok   "} laps {b["laps"]} '
-          f'{b["distance_m"]:7.1f}m  {wall:5.1f}s ({races / wall:5.0f} races/s)', flush=True)
+          f'{b["distance_m"]:7.1f}m  {wall:5.1f}s  x{sim_s / wall:,.0f} realtime '
+          f'(avg x{state.sim_seconds / state.wall:,.0f}, {state.sim_seconds / 3600:,.1f} h driven)', flush=True)
     append_csv(os.path.join(run_dir, 'history.csv'), HISTORY_HEADER, [
         state.gen, round(float(state.fitness[0]), 3), round(gen_best, 3),
         round(float(state.fitness.mean()), 3), round(float(pop_fit.mean()), 3),
         round(float(np.median(pop_fit)), 3), round(crash_rate, 4), round(state.sigma, 6), b['laps'],
         b['distance_m'], b['sim_time_s'], int(b['crashed']), b['median_speed_mps'], races, round(wall, 3),
-        round(races / wall, 1), int(improved)])
+        round(races / wall, 1), round(sim_s, 2), round(sim_s / wall, 1), round(state.sim_seconds / 3600, 4),
+        round(state.sim_seconds / state.wall, 1), int(improved)])
 
 
 def adapt_sigma(state, improved, args):
@@ -353,7 +363,9 @@ def train(racer, args, run_dir, state, all_tracks, recorder):
         if state.gen > 0:  # generation 0 has nothing to compare against
             adapt_sigma(state, improved, args)
         wall = time.time() - start
+        sim_s = float(sum(r['sim_time_s'] for r in pop_res))  # driving time simulated this generation
         state.races += len(pop)
+        state.sim_seconds += sim_s
         state.wall += wall
         gens_done += 1
 
@@ -361,7 +373,7 @@ def train(racer, args, run_dir, state, all_tracks, recorder):
         state.save(os.path.join(run_dir, 'checkpoint.npz'))
         if improved:
             save_best(run_dir, state, args, state.wall)
-        log_generation(run_dir, state, pop_fit, pop_res, improved, len(pop), wall)
+        log_generation(run_dir, state, pop_fit, pop_res, improved, len(pop), wall, sim_s)
         if recorder.due(state):
             r = recorder.record(state)
             laps = ', '.join(f'{t:.2f}s' for t in r['lap_times_s']) or 'none'
@@ -385,13 +397,16 @@ def finish(run_dir, args, state, recorder):
     summary = {'track': args.map, 'generations': state.gen + 1, 'car_races': state.races,
                'training_wall_s': round(state.wall, 1),
                'races_per_s': round(state.races / max(state.wall, 1e-9), 1),
+               'simulated_drive_hours': round(state.sim_seconds / 3600, 3),
+               'avg_speed_factor': round(state.sim_seconds / max(state.wall, 1e-9), 1),
                'best_generation': state.best_gen, 'best_fitness': float(state.fitness[0]),
                'score_metric': args.score_metric, 'final_sigma': state.sigma,
                'best_result': result or state.results[0]}
     write_json(os.path.join(run_dir, 'summary.json'), summary)
     b = summary['best_result']
     print(f'\n{state.gen + 1} generations, {state.races} races in {state.wall / 60:.1f} min '
-          f'({summary["races_per_s"]} races/s).\nBest car (gen {state.best_gen}): {args.score_metric} '
+          f'({summary["races_per_s"]} races/s).\n{summary["simulated_drive_hours"]:,.1f} hours of driving simulated, '
+          f'x{summary["avg_speed_factor"]:,.0f} realtime on average.\nBest car (gen {state.best_gen}): {args.score_metric} '
           f'{state.fitness[0]:.1f}, {"crashed" if b["crashed"] else "no crash"}, laps {b["laps"]}, '
           f'{b["distance_m"]:.1f} m' + (f', lap times {b.get("lap_times_s")}' if b.get('lap_times_s') else '')
           + f'\nSaved in {run_dir}')

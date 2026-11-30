@@ -20,8 +20,13 @@ from multiprocessing import Pool
 
 import numpy as np
 
+from fast_sim import make_fast_env
 from nn_controller import NNController
 from testing_env import make_ghost_env, race
+
+## Race in fast_sim.FastGhostEnv (all cars stepped in one compiled loop) instead of the
+## gym env. Results are bit-identical (python fast_sim.py checks); set False to compare.
+USE_FAST_SIM = True
 
 # Each worker process keeps its envs between calls so a track's map is only
 # loaded once per key. The cache is dropped when the key changes.
@@ -48,7 +53,7 @@ def _race_track(job):
         _envs_key = key
     n = len(params)
     if (map_path, n) not in _envs:
-        _envs[(map_path, n)] = make_ghost_env(map_path, n)
+        _envs[(map_path, n)] = (make_fast_env if USE_FAST_SIM else make_ghost_env)(map_path, n)
     env = _envs[(map_path, n)]
 
     controllers = []

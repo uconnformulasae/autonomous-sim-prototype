@@ -149,6 +149,10 @@ python genetic_sim/train_map.py --resume genetic_sim/runs/single_Budapest_<times
 
 Each generation keeps the best `elites` cars unchanged (they are not raced again: the sim is deterministic, so their scores are already known) and races `n - elites` children bred from them. Each child gets its own noise size around an adaptive `sigma`, which grows after a new best and shrinks otherwise to fine-tune, and resets after `stagnation_reset` generations without progress.
 
+Each generation's line shows the **speed factor**: simulated driving time (every car's race time, summed) divided by wall time, e.g. `x2,400 realtime` means 2,400 seconds of driving were simulated per real second. The running average and total hours driven are shown next to it, and logged in `history.csv` and `summary.json`. `run.py` prints the same factor.
+
+Training races run in `fast_sim.py`, which steps every car in one compiled loop instead of the gym's per-car Python loop. It reuses the gym's own physics and LiDAR functions, and its results are bit-identical to the gym env (`python genetic_sim/fast_sim.py` checks this and prints the speedup). Rendering still uses the gym env. To compare against the gym env, set `USE_FAST_SIM = False` in `parallel.py`.
+
 Everything is saved after every generation in `genetic_sim/runs/single_<map>_<timestamp>/`, so Ctrl+C loses at most the generation in progress:
 
 | File | Contents |

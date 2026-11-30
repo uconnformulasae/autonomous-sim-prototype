@@ -36,6 +36,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from f110_gym.envs.base_classes import RaceCar
 from nn_controller import SPEED_MAX, BatchPlanner, NNController, load_tracks
+from fast_sim import make_fast_env
 from scoring import ScoreKeeper
 from testing_env import TIMESTEP, best_from_saved, is_window_closed, make_ghost_env
 
@@ -53,12 +54,12 @@ def record_run(params, hidden, track, all_tracks, max_steps, env=None):
     @param track      Track name.
     @param all_tracks Result of load_tracks().
     @param max_steps  Step limit.
-    @param env        Optional 1-car env from make_ghost_env() for this track, to reuse.
+    @param env        Optional 1-car env from make_fast_env() for this track, to reuse.
     @return tuple (clip dict, result dict, env).
     """
     map_path, start_pose = all_tracks[track]
     if env is None:
-        env = make_ghost_env(map_path, 1)
+        env = make_fast_env(map_path, 1)  # bit-identical to the gym env, much faster
     c = NNController(hidden=hidden)
     c.net.set_params(params)
 
