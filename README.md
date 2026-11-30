@@ -26,8 +26,14 @@ Commands below are the same on every system except where a table shows one colum
 ### 1. Clone the repository
 
 ```bash
-git clone [https://github.com/uconnformulasae/autonomous-sim-prototype](https://github.com/uconnformulasae/autonomous-sim-prototype)
+git clone --recurse-submodules https://github.com/uconnformulasae/autonomous-sim-prototype
 cd autonomous-sim-prototype
+```
+
+The race tracks live in a git submodule (`genetic_sim/maps/f1tenth_racetracks`). A plain `git clone` leaves that folder empty, so use `--recurse-submodules` as above. If you already cloned without it, run this from inside the repository:
+
+```bash
+git submodule update --init --recursive
 ```
 
 ### 2. Create the virtual environment
@@ -213,3 +219,4 @@ You can also double-click `index.html` in Finder or File Explorer. If search or 
 | Folder `gym_env` already exists and has `bin/` instead of `Scripts/` | It was made on Linux/macOS (or WSL). It cannot run on Windows; use another folder name. |
 | macOS (Big Sur+) with rendering on: `ImportError: Can't find framework /System/Library/Frameworks/OpenGL.framework` | Run `pip install pyglet==1.5.20`. |
 | `f110-gym requires pyglet<1.5, but you have pyglet 1.5.20` | Safe to ignore; the environment should still work. |
+| Linux / WSL: GLU or OpenGL library not found (e.g. `ImportError: Library "GLU" not found`) | These are system libraries, not Python packages, so `pip` cannot install them. Run `sudo apt update && sudo apt install -y libglu1-mesa libgl1 libgl1-mesa-dri freeglut3-dev mesa-utils`, then retry. If rendering still fails, try `export LIBGL_ALWAYS_SOFTWARE=1`, and on WSL run `wsl --update` so the display (WSLg) works. |

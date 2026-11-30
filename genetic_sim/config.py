@@ -36,7 +36,7 @@ def get_config():
         'tracks': None,          # training tracks, in order (None: every track that is not a test track)
         'test_tracks': ['YasMarina', 'Zandvoort'],  # held out; the best car races them after every cycle
         'val_tracks': ['Monza', 'Spielberg'],  # validation set; only `run.py --grid` races it, never trained on
-        'score_metric': 'race_score', # what training ranks cars by: 'score' (general driving) or 'race_score' (pure speed, crash penalty)
+        'score_metric': 'score', # what training ranks cars by: 'score' (general driving) or 'race_score' (pure speed, crash penalty)
         'shuffle_tracks': False, # shuffle the training track order once at the start
         'load': None,            # path to a weights.npz / best.npz to start from (None: random nets)
         'show_track': None,      # track to render the final best car on (None: first test track; 'none': skip)

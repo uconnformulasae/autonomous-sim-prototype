@@ -1,0 +1,31 @@
+24 combinations of {'n': [200, 500], 'gens_per_group': [3, 5], 'tracks_per_group': [2], 'cycles': [2], 'sigma': [0.02, 0.05, 0.1], 'mutation_rate': [0.25, 1.0], 'max_time': [60.0]}
+train: Austin, BrandsHatch, Budapest, Catalunya, Hockenheim, IMS, Melbourne, Mexico City, Montreal, MoscowRaceway, Nuerburgring, Oschersleben, Sakhir, SaoPaulo, Sepang, Shanghai, Silverstone, Sochi, Spa
+validate: Monza, Spielberg
+
+[1/24] {'n': 200, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 0.25, 'max_time': 60.0}  val 570.6  Monza:468.5x  Spielberg:695.1x  (3238s)
+[2/24] {'n': 200, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 1.0, 'max_time': 60.0}  val 562.0  Monza:454.9x  Spielberg:694.3x  (3616s)
+[3/24] {'n': 200, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 0.25, 'max_time': 60.0}  val 1564.2  Monza:464.6x  Spielberg:5266.1  (3306s)
+[4/24] {'n': 200, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 1.0, 'max_time': 60.0}  val 1607.1  Monza:453.8x  Spielberg:5691.8  (2814s)
+[5/24] {'n': 200, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 0.25, 'max_time': 60.0}  val 546.2  Monza:449.1x  Spielberg:664.2x  (2546s)
+[6/24] {'n': 200, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 1.0, 'max_time': 60.0}  val 1373.6  Monza:463.1x  Spielberg:4074.1  (2366s)
+[7/24] {'n': 200, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 0.25, 'max_time': 60.0}  val 568.6  Monza:465.9x  Spielberg:693.9x  (6760s)
+[8/24] {'n': 200, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 1.0, 'max_time': 60.0}  val 558.5  Monza:451.9x  Spielberg:690.2x  (6197s)
+[9/24] {'n': 200, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 0.25, 'max_time': 60.0}  val 541.6  Monza:446.5x  Spielberg:657.0x  (6824s)
+[10/24] {'n': 200, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 1.0, 'max_time': 60.0}  val 545.1  Monza:437.7x  Spielberg:678.8x  (4447s)
+[11/24] {'n': 200, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 0.25, 'max_time': 60.0}  val 314.2  Monza:427.8x  Spielberg:230.7x  (4135s)
+[12/24] {'n': 200, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 1.0, 'max_time': 60.0}  val 406.6  Monza:447.0x  Spielberg:369.9x  (3470s)
+[13/24] {'n': 500, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 0.25, 'max_time': 60.0}  val 317.8  Monza:443.2x  Spielberg:227.9x  (8077s)
+[14/24] {'n': 500, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 1.0, 'max_time': 60.0}  val 538.0  Monza:442.5x  Spielberg:654.0x  (8170s)
+[15/24] {'n': 500, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 0.25, 'max_time': 60.0}  val 1550.2  Monza:446.0x  Spielberg:5388.1  (8318s)
+[16/24] {'n': 500, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 1.0, 'max_time': 60.0}  val 1624.4  Monza:454.2x  Spielberg:5808.9  (7883s)
+[17/24] {'n': 500, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 0.25, 'max_time': 60.0}  val 543.3  Monza:436.9x  Spielberg:675.5x  (7159s)
+[18/24] {'n': 500, 'gens_per_group': 3, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 1.0, 'max_time': 60.0}  val 816.2  Monza:476.9x  Spielberg:1397.0x  (5436s)
+[19/24] {'n': 500, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 0.25, 'max_time': 60.0}  val 570.5  Monza:467.6x  Spielberg:696.1x  (14315s)
+[20/24] {'n': 500, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.02, 'mutation_rate': 1.0, 'max_time': 60.0}  val 1620.6  Monza:454.6x  Spielberg:5777.3  (16354s)
+[21/24] {'n': 500, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 0.25, 'max_time': 60.0}  val 553.7  Monza:451.9x  Spielberg:678.5x  (16923s)
+[22/24] {'n': 500, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.05, 'mutation_rate': 1.0, 'max_time': 60.0}  val 337.1  Monza:444.3x  Spielberg:255.8x  (11186s)
+[23/24] {'n': 500, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 0.25, 'max_time': 60.0}  val 1054.0  Monza:421.2x  Spielberg:2637.4x  (11059s)
+[24/24] {'n': 500, 'gens_per_group': 5, 'tracks_per_group': 2, 'cycles': 2, 'sigma': 0.1, 'mutation_rate': 1.0, 'max_time': 60.0}  val 534.8  Monza:429.0x  Spielberg:666.6x  (8462s)
+
+IDEAL SETTINGS (val 1624.4): n=500, gens_per_group=3, tracks_per_group=2, cycles=2, sigma=0.05, mutation_rate=1.0, max_time=60.0
+Saved to /home/azureuser/sim/genetic_sim/runs/gridsearch_20261122_220820
