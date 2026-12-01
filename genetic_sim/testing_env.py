@@ -14,11 +14,11 @@ Outputs, in runs/<track>_<timestamp>/:
     weights.npz  params      (n, P) flat weights+biases per car, as MLP.get_params()
                  layer_sizes layer sizes of the MLP, to rebuild it
                  seeds       weight-init seed per car
-    results.csv  car, seed, score, crashed, death_time_s, sim_time_s, distance_m,
-                 median_speed_mps, laps
+    results.csv  car, seed, fitness, outcome, lap_time_s, progress_m, progress_pct, crashed,
+                 death_time_s, sim_time_s, distance_m, median_speed_mps, laps (see scoring.py)
 
     death_time_s is the sim time of the crash, empty if the car never crashed
-    (it finished 2 laps or hit --max-time).
+    (it completed its lap or hit --max-time).
 
 Rendering is on by default: the camera follows the leading car (orange),
 running cars are purple and crashed cars grey. When the race ends the window
@@ -40,7 +40,8 @@ import numpy as np
 
 from f110_gym.envs.base_classes import Integrator, RaceCar
 from nn_controller import HERE, NUM_BEAMS, BatchPlanner, NNController, load_tracks, make_env
-from scoring import ScoreKeeper
+from runlog import attach, capture
+from scoring import ScoreKeeper, centerline, describe
 
 
 MAP = "Budapest"
@@ -66,12 +67,12 @@ def is_window_closed(ex):
 def add_race_view(env):
     """@brief Register a render callback: follow the leader, colour cars by state, show status.
 
-    @param env The gym env; race() must set env.unwrapped.view (alive, distance, time, score).
+    @param env The gym env; race() must set env.unwrapped.view (alive, progress, time, length).
     """
     def render_callback(e):
         v = env.unwrapped.view
-        alive, distance = v['alive'], v['distance']
-        leader = int(np.argmax(np.where(alive, distance, -1))) if alive.any() else int(np.argmax(distance))
+        alive, progress = v['alive'], v['progress']
+        leader = int(np.argmax(np.where(alive, progress, -1))) if alive.any() else int(np.argmax(progress))
 
         for i, car in enumerate(e.cars):
             colour = LEADER_COLOUR if i == leader else ALIVE_COLOUR if alive[i] else DEAD_COLOUR
@@ -81,7 +82,7 @@ def add_race_view(env):
         y = e.cars[leader].vertices[1::2]
         top, bottom, left, right = max(y), min(y), min(x), max(x)
         e.score_label.text = (f'Time: {v["time"]:.2f}s  Running: {alive.sum()}/{len(alive)}  '
-                              f'Leader: car {leader} ({distance[leader]:.1f} m, score {v["score"][leader]:.0f})')
+                              f'Leader: car {leader} ({100 * progress[leader] / v["length"]:.0f}% of the lap)')
         e.score_label.x = left
         e.score_label.y = top - 700
         e.left, e.right = left - 800, right + 800
@@ -220,7 +221,8 @@ def _freeze_on_crash(agent):
 
 
 def race(env, controllers, start_pose, max_steps, render):
-    """@brief Drive all cars at once until every car has crashed or time runs out.
+    """@brief Race all cars over one standing-start lap: each car drives until it
+    completes the lap or crashes; the race ends when all have, or time runs out.
 
     @param env         Env from make_ghost_env().
     @param controllers One NNController per car.
@@ -235,17 +237,17 @@ def race(env, controllers, start_pose, max_steps, render):
     obs, _, _, _ = env.reset(np.array([start_pose] * n))
     planner = BatchPlanner(controllers)  # all cars' nets in one batched forward pass
 
-    scorer = ScoreKeeper(n, obs, TIMESTEP)
+    scorer = ScoreKeeper(n, obs, TIMESTEP, max_steps * TIMESTEP, centerline(env.unwrapped.map_name, start_pose))
     alive = scorer.alive
     # Shared with the render callback; the arrays are updated in place.
-    view = env.unwrapped.view = {'alive': alive, 'distance': scorer.distance, 'time': 0.0,
-                                 'score': scorer.score}
+    view = env.unwrapped.view = {'alive': alive, 'progress': scorer.progress, 'time': 0.0,
+                                 'length': scorer.line.length}
 
     sim_time = 0.0
     steps = 0
     # The env's own done flag only tracks car 0, so it is ignored here.
     while alive.any() and steps < max_steps:
-        actions = planner.plan(obs, alive)  # crashed cars get [0, 0] and stay put
+        actions = planner.plan(obs, alive)  # stopped (crashed or finished) cars get [0, 0]
         obs, step_reward, _, _ = env.step(actions)
         sim_time += step_reward
         steps += 1
@@ -281,8 +283,7 @@ def show_best(params, hidden, track, all_tracks, max_steps):
     env = make_ghost_env(map_path, 1)
     add_race_view(env)
     (r,), window_open = race(env, [c], start_pose, max_steps, render=True)
-    print(f'{track}: score {r["score"]:.1f}  {"crashed" if r["crashed"] else "survived"}  '
-          f'dist={r["distance_m"]:.1f}m  laps={r["laps"]}')
+    print(f'{track}: {describe(r)}  fitness {r["fitness"]:.4f}  dist={r["distance_m"]:.1f}m')
     if window_open:
         try:
             while True:
@@ -322,14 +323,17 @@ def best_from_saved(path):
     scores = None
     if len(controllers) > 1 and os.path.exists(results_csv):
         with open(results_csv, newline='') as f:
-            scores = [float(r['score']) for r in csv.DictReader(f)]
+            rows = list(csv.DictReader(f))
+        key = 'fitness' if rows and 'fitness' in rows[0] else 'score'  # older files have 'score'
+        scores = [float(r[key]) for r in rows]
     elif len(controllers) > 1 and os.path.exists(generations_csv):
         # a training run's population.npz is the population of the last logged generation
         with open(generations_csv, newline='') as f:
             rows = list(csv.DictReader(f))
         if rows:
             last = max(int(r['gen']) for r in rows)
-            by_car = {int(r['car']): float(r['geom_mean']) for r in rows if int(r['gen']) == last}
+            key = 'fitness' if 'fitness' in rows[0] else 'geom_mean'  # older runs have 'geom_mean'
+            by_car = {int(r['car']): float(r[key]) for r in rows if int(r['gen']) == last}
             if len(by_car) == len(controllers):
                 scores = [by_car[i] for i in range(len(controllers))]
     if scores is not None and len(scores) == len(controllers):
@@ -353,6 +357,7 @@ def main():
     parser.add_argument('--load', help='race nets from a saved weights.npz instead of new random ones')
     parser.add_argument('--headless', action='store_true', help='no render window (faster)')
     args = parser.parse_args()
+    capture()  # also written to console.txt in the run folder
     render = render and not args.headless
 
     tracks = load_tracks()
@@ -367,6 +372,7 @@ def main():
 
     run_dir = os.path.join(HERE, 'runs', f'{args.map.replace(" ", "")}_{time.strftime("%Y%m%d_%H%M%S")}')
     os.makedirs(run_dir)
+    attach(run_dir)
     save_weights(os.path.join(run_dir, 'weights.npz'), controllers, seeds)
 
     env = make_ghost_env(map_path, len(controllers))
@@ -377,17 +383,17 @@ def main():
     raced, window_open = race(env, controllers, start_pose, max_steps, render)
     results = [{'car': i, 'seed': seed, **r} for i, (seed, r) in enumerate(zip(seeds, raced))]
     for r in results:
-        print(f"car {r['car']:3d}  score={r['score']:8.1f}  {'crashed' if r['crashed'] else 'survived':8s}  "
+        print(f"car {r['car']:3d}  {describe(r):12s}  fitness={r['fitness']:.4f}  "
               f"t={r['sim_time_s']:7.2f}s  dist={r['distance_m']:7.2f}m  "
-              f"median v={r['median_speed_mps']:5.2f}m/s  laps={r['laps']}")
+              f"median v={r['median_speed_mps']:5.2f}m/s")
 
     with open(os.path.join(run_dir, 'results.csv'), 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=list(results[0]))
         writer.writeheader()
         writer.writerows(results)
 
-    best = max(results, key=lambda r: r['score'])
-    print(f"\nBest: car {best['car']} scored {best['score']} ({best['distance_m']} m). Saved to {run_dir}")
+    best = max(results, key=lambda r: r['fitness'])
+    print(f"\nBest: car {best['car']}, {describe(best)} (fitness {best['fitness']:.4f}). Saved to {run_dir}")
 
     # Keep the final frame up until the window is closed.
     if window_open:

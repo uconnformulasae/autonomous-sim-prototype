@@ -20,9 +20,9 @@ from multiprocessing import Pool
 
 import numpy as np
 
-from fast_sim import clear_cache, make_fast_env
+from fast_sim import clear_cache, make_env
 from nn_controller import NNController
-from testing_env import make_ghost_env, race
+from testing_env import race
 
 # Each worker process keeps its envs between calls so a track's map is only
 # loaded once per key. The cache (and fast_sim's per-map templates) is dropped
@@ -52,7 +52,7 @@ def _race_track(job):
         _envs_key = key
     n = len(params)
     if (map_path, n, fast) not in _envs:
-        _envs[(map_path, n, fast)] = (make_fast_env if fast else make_ghost_env)(map_path, n)
+        _envs[(map_path, n, fast)] = make_env(map_path, n, fast)
     env = _envs[(map_path, n, fast)]
 
     controllers = []

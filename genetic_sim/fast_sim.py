@@ -168,6 +168,7 @@ class FastGhostEnv:
 
         self.scan_simulator = s
         self.unwrapped = self
+        self.map_name = map_path  # as F110Env, so race() can find the track's centerline
         self.num_agents = n
         self.timestep = template.timestep
         self.seed = car.seed
@@ -263,6 +264,18 @@ def make_fast_env(map_path, n):
         from testing_env import make_ghost_env
         _templates[map_path] = make_ghost_env(map_path, 1)
     return FastGhostEnv(map_path, n, _templates[map_path])
+
+
+def make_env(map_path, n, fast):
+    """@brief The race env every pipeline uses: FastGhostEnv if fast, else the gym ghost env.
+
+    Both give identical results (see --verify); fast is just quicker. `fast` should be
+    check_before_training()'s answer, so the gym env is used whenever the check fails.
+    """
+    if fast:
+        return make_fast_env(map_path, n)
+    from testing_env import make_ghost_env
+    return make_ghost_env(map_path, n)
 
 
 def clear_cache():
@@ -468,6 +481,10 @@ def main():
     args = parser.parse_args()
     if not args.verify:
         parser.error('nothing to do; pass --verify')
+    from runlog import attach
+    log_dir = os.path.join(HERE, 'runs', f'verify_{time.strftime("%Y%m%d_%H%M%S")}')
+    os.makedirs(log_dir, exist_ok=True)
+    attach(log_dir)  # the whole check is saved in runs/verify_<timestamp>/console.txt
     import warnings
     warnings.filterwarnings('ignore', message='Chosen integrator is RK4')
     from nn_controller import load_tracks

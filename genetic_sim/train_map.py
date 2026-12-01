@@ -10,31 +10,31 @@ specialise.
 
 The algorithm, each generation:
 
-    elites      the best `elites` cars ever seen, kept unchanged. They are NOT
-                raced again: the sim is deterministic, so their scores are known.
-    children    n - elites new cars. Each picks an elite parent (better elites
-                more often), optionally mixes in a second elite's weights
-                (crossover_rate), then adds Gaussian noise. Each child draws its
-                own noise size, sigma * exp(sigma_spread * N(0, 1)), so every
-                generation tries both fine and bold changes.
-    selection   elites + children are ranked by score_metric; the top `elites`
-                become the next elites. The best car can never get worse.
+    best        the single best car ever seen, kept unchanged. It is NOT raced
+                again: the sim is deterministic, so its fitness is known.
+    children    n - 1 new cars, every one a slightly altered copy of the best:
+                its weights plus Gaussian noise. Each child draws its own noise
+                size, sigma * exp(sigma_spread * N(0, 1)), so every generation
+                tries both fine and bold changes around the best.
+    selection   if a child beats the best, it becomes the new best (a tie keeps
+                the old one). The best car can never get worse.
     sigma       grows (sigma_grow) after a generation that beats the best ever,
                 shrinks (sigma_decay) after one that does not, so it zooms in to
                 fine-tune; after stagnation_reset generations without a new best
                 it jumps back to the starting sigma to escape a dead end.
 
-Cars are ranked by the raw score on the track (not combine_scores(), whose
-floor would make every early crash tie).
+Cars are ranked by scoring.py's rule: a completed lap beats no lap, the
+fastest lap wins among finishers, and the furthest along the track wins while
+no car finishes. Every race is one standing-start lap.
 
 Outputs, in runs/single_<map>_<timestamp>/ (saved every generation, so Ctrl+C
 or a crash loses at most the generation in progress):
     config.json        settings used (also lets replay.py find the track)
-    checkpoint.npz     full training state: elites and their scores and results,
+    checkpoint.npz     full training state: the best car, its fitness and result,
                        sigma, generation, RNG state. --resume continues from it exactly.
     best.npz           best car ever, weights.npz format (replay.py, testing_env.py --load,
                        or `load` in config / run.py --resume to train further)
-    best_stats.json    that car's stats: score, laps, lap times, distance, speeds, generation
+    best_stats.json    that car's stats: fitness, lap time or progress, distance, speeds, generation
     best_run.npz       replayable clip of its run (see clip.py): pose, speed and
                        commands at every step, plus the weights
     best_run.png       picture of that run, trail coloured by speed
@@ -68,17 +68,21 @@ for _var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
 import numpy as np
 
 from clip import record_run, render_gif, save_clip, play
+from scoring import describe
+from benchmark import (format_trial, TRAIN_LAP_SPEED, lap_time_at, time_trial, track_length,
+                       update_specialist)
 from config import get_single_map_config
 from fast_sim import check_before_training
-from nn_controller import HERE, NNController, load_tracks
+from nn_controller import HERE, SPEED_MAX, NNController, load_tracks
 from parallel import Racer
+from runlog import attach, capture
 from testing_env import TIMESTEP, load_population, make_population, write_population
 
-HISTORY_HEADER = ['gen', 'best_ever', 'gen_best', 'elite_mean', 'pop_mean', 'pop_median', 'crash_rate',
-                  'sigma', 'best_laps', 'best_distance_m', 'best_sim_time_s', 'best_crashed',
+HISTORY_HEADER = ['gen', 'best_ever', 'gen_best', 'pop_mean', 'pop_median', 'crash_rate', 'lap_rate',
+                  'sigma', 'best_lap_s', 'best_progress_pct', 'best_distance_m', 'best_sim_time_s', 'best_crashed',
                   'best_median_speed_mps', 'races', 'wall_s', 'races_per_s', 'sim_s', 'speed_factor',
                   'total_drive_h', 'avg_speed_factor', 'improved']
-IMPROVE_HEADER = ['gen', 'fitness', 'laps', 'distance_m', 'sim_time_s', 'crashed', 'median_speed_mps',
+IMPROVE_HEADER = ['gen', 'fitness', 'lap_time_s', 'progress_pct', 'distance_m', 'sim_time_s', 'crashed', 'median_speed_mps',
                   'sigma', 'elapsed_s']
 
 
@@ -92,10 +96,10 @@ def fail(msg):
 class State:
     """@brief Everything needed to continue training exactly: saved as checkpoint.npz."""
 
-    def __init__(self, elites, fitness, results, sigma, rng, hidden):
-        self.elites = elites          # (k, P) best cars ever, best first
-        self.fitness = fitness        # (k,) their scores
-        self.results = results        # their race result dicts
+    def __init__(self, best, fitness, result, sigma, rng, hidden):
+        self.best = best              # (P,) best car ever (None before generation 0)
+        self.fitness = fitness        # its fitness (scoring.py)
+        self.result = result          # its race result dict
         self.sigma = sigma
         self.rng = rng
         self.hidden = tuple(int(h) for h in hidden)
@@ -111,7 +115,7 @@ class State:
         net = NNController(hidden=self.hidden).net
         layer_sizes = [net.weights[0].shape[0]] + [W.shape[1] for W in net.weights]
         tmp = path[:-4] + '.tmp.npz'
-        np.savez(tmp, elites=self.elites, fitness=self.fitness, results=json.dumps(self.results),
+        np.savez(tmp, best=self.best, fitness=self.fitness, result=json.dumps(self.result),
                  sigma=self.sigma, rng=json.dumps(self.rng.bit_generator.state), layer_sizes=layer_sizes,
                  gen=self.gen, stagnant=self.stagnant, best_gen=self.best_gen, races=self.races,
                  wall=self.wall, sim_seconds=self.sim_seconds)
@@ -123,57 +127,46 @@ class State:
         d = np.load(path)
         rng = np.random.default_rng()
         rng.bit_generator.state = json.loads(str(d['rng']))
-        s = cls(d['elites'], d['fitness'], json.loads(str(d['results'])), float(d['sigma']), rng,
-                d['layer_sizes'][1:-1])
+        if 'best' in d.files:
+            best, fitness, result = d['best'], float(d['fitness']), json.loads(str(d['result']))
+        else:  # checkpoint from the earlier several-elites version: keep its best
+            best, fitness, result = d['elites'][0], float(d['fitness'][0]), json.loads(str(d['results']))[0]
+        s = cls(best, fitness, result, float(d['sigma']), rng, d['layer_sizes'][1:-1])
         s.gen, s.stagnant, s.best_gen = int(d['gen']), int(d['stagnant']), int(d['best_gen'])
         s.races, s.wall = int(d['races']), float(d['wall'])
         s.sim_seconds = float(d['sim_seconds']) if 'sim_seconds' in d.files else 0.0
         return s
 
 
-def make_children(elites, m, sigma, args, rng):
-    """@brief m new cars bred from the elites.
+def make_children(best, m, sigma, args, rng):
+    """@brief m slightly altered copies of the best car.
 
-    @param elites (k, P) parents, best first.
-    @param m      Number of children.
-    @param sigma  Current noise std.
-    @param args   Settings.
-    @param rng    numpy Generator.
+    @param best  (P,) the best car's weights.
+    @param m     Number of children.
+    @param sigma Current noise std.
+    @param args  Settings.
+    @param rng   numpy Generator.
     @return ndarray (m, P).
     """
-    k, P = elites.shape
-    w = np.log(k + 0.5) - np.log(np.arange(1, k + 1))  # rank weights: the best elite is picked most
-    w /= w.sum()
-    children = elites[rng.choice(k, size=m, p=w)].copy()
-    if args.crossover_rate > 0 and k > 1:
-        cross = np.flatnonzero(rng.random(m) < args.crossover_rate)
-        if len(cross):
-            mates = elites[rng.choice(k, size=len(cross), p=w)]
-            take = rng.random((len(cross), P)) < 0.5
-            children[cross] = np.where(take, mates, children[cross])
     scales = sigma * np.exp(args.sigma_spread * rng.standard_normal(m))
-    noise = rng.standard_normal((m, P)) * scales[:, None]
+    noise = rng.standard_normal((m, best.size)) * scales[:, None]
     if args.mutation_rate < 1.0:
-        noise *= rng.random((m, P)) < args.mutation_rate
-    children += noise
-    return children
+        noise *= rng.random((m, best.size)) < args.mutation_rate
+    return best[None, :] + noise
 
 
-def select(state, pop, fit, results, k):
-    """@brief Keep the best k of the current elites and the newly raced cars.
+def select(state, pop, fit, results):
+    """@brief Make the best newly raced car the best ever if it beats the current one.
 
-    Ties go to the older car (elites first), so an unchanged best stays put.
+    A tie keeps the current best (and among the new cars, the first one).
 
     @return bool Whether the best ever improved.
     """
-    all_params = np.concatenate([state.elites, pop]) if len(state.elites) else pop
-    all_fit = np.concatenate([state.fitness, fit]) if len(state.fitness) else fit
-    all_res = list(state.results) + list(results)
-    order = np.argsort(-all_fit, kind='stable')[:k]
-    improved = len(state.fitness) == 0 or all_fit[order[0]] > state.fitness[0]
-    state.elites, state.fitness = all_params[order], all_fit[order]
-    state.results = [all_res[i] for i in order]
-    return bool(improved)
+    i = int(np.argmax(fit))
+    if state.best is not None and fit[i] <= state.fitness:
+        return False
+    state.best, state.fitness, state.result = pop[i].copy(), float(fit[i]), results[i]
+    return True
 
 
 def initial_population(args, rng):
@@ -232,17 +225,16 @@ def write_json(path, obj):
 
 def save_best(run_dir, state, args, elapsed):
     """@brief Write best.npz, best_stats.json and the improvement records for a new best ever."""
-    best = state.elites[0]
+    best = state.best
     write_population(os.path.join(run_dir, 'best.npz'), best[None, :], state.hidden)
     write_population(os.path.join(run_dir, 'improvements', f'gen_{state.gen:05d}.npz'), best[None, :],
                      state.hidden)
-    r = state.results[0]
+    r = state.result
     stats_path = os.path.join(run_dir, 'best_stats.json')
-    write_json(stats_path, {'track': args.map, 'generation': state.gen, 'fitness': float(state.fitness[0]),
-                            'score_metric': args.score_metric, **r,
+    write_json(stats_path, {'track': args.map, 'generation': state.gen, **r,
                             'clip': 'not recorded yet (recorded every clip_every generations and at the end)'})
     append_csv(os.path.join(run_dir, 'improvements.csv'), IMPROVE_HEADER,
-               [state.gen, round(float(state.fitness[0]), 3), r['laps'], r['distance_m'], r['sim_time_s'],
+               [state.gen, round(state.fitness, 6), r['lap_time_s'], r['progress_pct'], r['distance_m'], r['sim_time_s'],
                 int(r['crashed']), r['median_speed_mps'], round(state.sigma, 5), round(elapsed, 1)])
 
 
@@ -267,20 +259,19 @@ class ClipRecorder:
         @return dict The run's stats from the recording.
         """
         args = self.args
-        clip, result, self.env = record_run(state.elites[0], state.hidden, args.map, self.all_tracks,
+        clip, result, self.env = record_run(state.best, state.hidden, args.map, self.all_tracks,
                                             int(args.max_time / TIMESTEP), self.env, fast=self.fast)
-        expected = float(state.fitness[0])
-        if abs(result[args.score_metric] - expected) > 1e-6 * max(1.0, abs(expected)):
-            print(f'WARNING: the recorded run scored {result[args.score_metric]} but training saw {expected}; '
+        expected = state.fitness
+        if abs(result['fitness'] - expected) > 1e-6:
+            print(f'WARNING: the recorded run got fitness {result["fitness"]} but training saw {expected}; '
                   f'the sim is not deterministic on this machine, so the clip may differ slightly.')
-        title = f'gen {state.best_gen}  {args.score_metric} {expected:.1f}'
+        title = f'gen {state.best_gen}  {describe(result)}'
         save_clip(os.path.join(self.run_dir, 'best_run.npz'), clip)
         render_gif(clip, os.path.join(self.run_dir, 'best_run.gif') if gif else None,
                    fps=args.clip_fps, speed=args.clip_speed, width=args.clip_width,
                    png_path=os.path.join(self.run_dir, 'best_run.png'), title=title)
         write_json(os.path.join(self.run_dir, 'best_stats.json'),
-                   {'track': args.map, 'generation': state.best_gen, 'fitness': expected,
-                    'score_metric': args.score_metric, **result,
+                   {'track': args.map, 'generation': state.best_gen, **result,
                     'clip': 'best_run.npz' + (', best_run.gif' if gif else '') + ', best_run.png'})
         self.recorded_gen, self.last_gen = state.best_gen, state.gen
         return result
@@ -295,19 +286,18 @@ def log_generation(run_dir, state, pop_fit, pop_res, improved, races, wall, sim_
     time (up to its crash or max_time) summed, divided by the generation's wall
     time. x1000 means 1000 seconds of driving were simulated per real second.
     """
-    b = state.results[0]
+    b = state.result
     crash_rate = float(np.mean([r['crashed'] for r in pop_res]))
+    lap_rate = float(np.mean([r['laps'] for r in pop_res]))
     gen_best = float(pop_fit.max())
-    print(f'gen {state.gen:5d}  best {state.fitness[0]:9.1f}{"*" if improved else " "} (gen {state.best_gen})  '
-          f'this gen {gen_best:9.1f}  mean {pop_fit.mean():9.1f}  crash {crash_rate:4.0%}  '
-          f'sigma {state.sigma:.4f}  | best: {"crash" if b["crashed"] else "ok   "} laps {b["laps"]} '
-          f'{b["distance_m"]:7.1f}m  {wall:5.1f}s  x{sim_s / wall:,.0f} realtime '
+    print(f'gen {state.gen:5d}  best {describe(b):>13s}{"*" if improved else " "} (gen {state.best_gen})  '
+          f'fitness {state.fitness:.4f}  this gen {gen_best:.4f}  lapped {lap_rate:4.0%}  crash {crash_rate:4.0%}  '
+          f'sigma {state.sigma:.4f}  |  {wall:5.1f}s  x{sim_s / wall:,.0f} realtime '
           f'(avg x{state.sim_seconds / state.wall:,.0f}, {state.sim_seconds / 3600:,.1f} h driven)', flush=True)
     append_csv(os.path.join(run_dir, 'history.csv'), HISTORY_HEADER, [
-        state.gen, round(float(state.fitness[0]), 3), round(gen_best, 3),
-        round(float(state.fitness.mean()), 3), round(float(pop_fit.mean()), 3),
-        round(float(np.median(pop_fit)), 3), round(crash_rate, 4), round(state.sigma, 6), b['laps'],
-        b['distance_m'], b['sim_time_s'], int(b['crashed']), b['median_speed_mps'], races, round(wall, 3),
+        state.gen, round(state.fitness, 6), round(gen_best, 6), round(float(pop_fit.mean()), 6),
+        round(float(np.median(pop_fit)), 6), round(crash_rate, 4), round(lap_rate, 4), round(state.sigma, 6),
+        b['lap_time_s'], b['progress_pct'], b['distance_m'], b['sim_time_s'], int(b['crashed']), b['median_speed_mps'], races, round(wall, 3),
         round(races / wall, 1), round(sim_s, 2), round(sim_s / wall, 1), round(state.sim_seconds / 3600, 4),
         round(state.sim_seconds / state.wall, 1), int(improved)])
 
@@ -348,18 +338,18 @@ def train(racer, args, run_dir, state, all_tracks, recorder):
         if state is None:  # generation 0
             rng = np.random.default_rng(args.seed)
             pop, hidden = initial_population(args, rng)
-            state = State(np.empty((0, pop.shape[1])), np.empty(0), [], args.sigma, rng, hidden)
+            state = State(None, None, None, args.sigma, rng, hidden)
             gen_label = 0
         else:
-            pop = make_children(state.elites, args.n - len(state.elites), state.sigma, args, state.rng)
+            pop = make_children(state.best, args.n - 1, state.sigma, args, state.rng)
             gen_label = state.gen + 1
 
         # The cache key never changes, so each worker builds its env for this track once.
         per_track = racer.race(('single', args.map), [args.map], all_tracks, pop, state.hidden, max_steps)
         pop_res = per_track[args.map]
-        pop_fit = np.array([r[args.score_metric] for r in pop_res], dtype=np.float64)
+        pop_fit = np.array([r['fitness'] for r in pop_res], dtype=np.float64)
 
-        improved = select(state, pop, pop_fit, pop_res, args.elites)
+        improved = select(state, pop, pop_fit, pop_res)
         state.gen = gen_label
         if improved:
             state.best_gen = state.gen
@@ -379,8 +369,7 @@ def train(racer, args, run_dir, state, all_tracks, recorder):
         log_generation(run_dir, state, pop_fit, pop_res, improved, len(pop), wall, sim_s)
         if recorder.due(state):
             r = recorder.record(state)
-            laps = ', '.join(f'{t:.2f}s' for t in r['lap_times_s']) or 'none'
-            print(f'      clip saved: best car of gen {state.best_gen}, laps done in {laps}')
+            print(f'      clip saved: best car of gen {state.best_gen}, {describe(r)}')
 
 
 def finish(run_dir, args, state, recorder):
@@ -397,22 +386,31 @@ def finish(run_dir, args, state, recorder):
         print('GIF skipped. Make it later with: python clip.py '
               f'{os.path.join(run_dir, "best_run.npz")} --gif {os.path.join(run_dir, "best_run.gif")}')
         result = recorder.record(state, gif=False) if recorder.recorded_gen != state.best_gen else None
+    trial = time_trial(state.best, state.hidden, args.map, recorder.all_tracks, recorder.fast)
+    became, ref = update_specialist(args.map, state.best, state.hidden, trial,
+                                    {'run_dir': run_dir, 'generation': state.best_gen,
+                                     'fitness': state.fitness})
     summary = {'track': args.map, 'generations': state.gen + 1, 'car_races': state.races,
                'training_wall_s': round(state.wall, 1),
                'races_per_s': round(state.races / max(state.wall, 1e-9), 1),
                'simulated_drive_hours': round(state.sim_seconds / 3600, 3),
                'avg_speed_factor': round(state.sim_seconds / max(state.wall, 1e-9), 1),
-               'best_generation': state.best_gen, 'best_fitness': float(state.fitness[0]),
-               'score_metric': args.score_metric, 'final_sigma': state.sigma, 'sim': recorder.sim,
-               'best_result': result or state.results[0]}
+               'best_generation': state.best_gen, 'best_fitness': state.fitness,
+               'final_sigma': state.sigma, 'sim': recorder.sim,
+               'best_result': result or state.result, 'time_trial': trial,
+               'specialist_reference': 'this run' if became else ref.get('run_dir')}
     write_json(os.path.join(run_dir, 'summary.json'), summary)
     b = summary['best_result']
     print(f'\n{state.gen + 1} generations, {state.races} races in {state.wall / 60:.1f} min '
           f'({summary["races_per_s"]} races/s).\n{summary["simulated_drive_hours"]:,.1f} hours of driving simulated, '
-          f'x{summary["avg_speed_factor"]:,.0f} realtime on average.\nBest car (gen {state.best_gen}): {args.score_metric} '
-          f'{state.fitness[0]:.1f}, {"crashed" if b["crashed"] else "no crash"}, laps {b["laps"]}, '
-          f'{b["distance_m"]:.1f} m' + (f', lap times {b.get("lap_times_s")}' if b.get('lap_times_s') else '')
-          + f'\nSaved in {run_dir}')
+          f'x{summary["avg_speed_factor"]:,.0f} realtime on average.\nBest car (gen {state.best_gen}): '
+          f'{describe(b)}, fitness {state.fitness:.4f}, {b["distance_m"]:.1f} m driven\nSaved in {run_dir}')
+    print(f'Time trial (one standing-start lap): {format_trial(trial)}')
+    if became:
+        print(f'New {args.map} specialist reference (runs/specialists), used by run.py lap comparisons.')
+    else:
+        print(f'Kept the existing {args.map} specialist (lap {format_trial(ref)}, {ref.get("run_dir")}): '
+              'it is faster.')
 
 
 # ----------------------------------------------------------------------------- entry point
@@ -421,12 +419,12 @@ def check_config(args, all_tracks):
     """@brief Validate the settings."""
     if args.map not in all_tracks:
         fail(f'unknown map {args.map!r}; choose from: {", ".join(all_tracks)}')
-    if not 1 <= args.elites < args.n:
-        fail('elites must be at least 1 and less than n')
-    if args.score_metric not in ('score', 'race_score'):
-        fail("score_metric must be 'score' or 'race_score'")
+    if args.n < 2:
+        fail('n must be at least 2 (the best car plus at least one altered copy)')
     if args.load and not os.path.exists(args.load):
         fail(f'load file not found: {args.load}')
+    if not isinstance(args.max_time, (int, float)) or args.max_time <= 0:
+        fail("max_time must be a number of seconds or 'auto'")
     if not 0 < args.sigma_min <= args.sigma <= args.sigma_max:
         fail('need 0 < sigma_min <= sigma <= sigma_max')
 
@@ -444,6 +442,7 @@ def main():
     parser.add_argument('--show', action='store_true', help='play the best run in the sim window at the end')
     cli = parser.parse_args()
     warnings.filterwarnings('ignore', message='Chosen integrator is RK4')
+    capture()  # everything printed also goes to console.txt in the run folder
 
     state = None
     if cli.resume:
@@ -458,7 +457,7 @@ def main():
         if cli.map or cli.load:
             fail('--resume continues the same track and population; --map / --load start a new run')
         state = State.load(ckpt)
-        print(f'Resuming {run_dir} after generation {state.gen} (best {state.fitness[0]:.1f}, '
+        print(f'Resuming {run_dir} after generation {state.gen} (best {state.fitness:.1f}, '
               f'sigma {state.sigma:.4f})')
     else:
         cfg = get_single_map_config()
@@ -483,17 +482,25 @@ def main():
     args = argparse.Namespace(**{**get_single_map_config(), **cfg})
 
     all_tracks = load_tracks()
+    if args.max_time == 'auto':
+        args.max_time = lap_time_at(args.map, all_tracks, TRAIN_LAP_SPEED)
     check_config(args, all_tracks)
+    one_lap = track_length(args.map, all_tracks) / SPEED_MAX
+    if args.max_time < one_lap:
+        print(f'NOTE: {args.max_time:g}s races are too short to finish a lap of {args.map} even at full '
+              f'speed (needs {one_lap:.0f}s), so this run will produce no lap times.')
     if run_dir is None:
         run_dir = new_run_dir(args.map)
         write_json(os.path.join(run_dir, 'config.json'), {**vars(args), 'track': args.map,
                                                           'test_tracks': [args.map]})
+    attach(run_dir)
     recorder = ClipRecorder(run_dir, args, all_tracks)
     if state is not None:
         recorder.recorded_gen = state.best_gen if os.path.exists(os.path.join(run_dir, 'best_run.npz')) else None
 
-    print(f'Run: {run_dir}\nTrack {args.map}: {args.n} cars per generation ({args.elites} elites kept, '
-          f'{args.n - args.elites} new), {args.max_time:g}s races, ranked by {args.score_metric}\n'
+    print(f'Run: {run_dir}\nTrack {args.map}: {args.n} cars per generation (the best car kept, '
+          f'{args.n - 1} altered copies of it), {args.max_time:g}s races, ranked by lap time, '
+          'or by progress along the track while no car finishes\n'
           'Stops at: ' + ' or '.join(([f'{args.max_gens} generations'] if args.max_gens else []) +
                                      ([f'{args.max_minutes:g} minutes'] if args.max_minutes else []) +
                                      ['Ctrl+C']))
@@ -501,7 +508,7 @@ def main():
         fast = check_before_training([args.map], all_tracks)
         recorder.fast, recorder.sim = fast, 'fast sim (verified)' if fast else 'gym env'
         with Racer(args.workers, args.n, fast=fast) as racer:
-            print(f'{racer.describe(args.n - args.elites, 1)}\n')
+            print(f'{racer.describe(args.n - 1, 1)}\n')
             state = train(racer, args, run_dir, state, all_tracks, recorder)
     except KeyboardInterrupt:
         # train() keeps `state` only in its own frame; the checkpoint on disk is the truth.

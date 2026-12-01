@@ -35,7 +35,8 @@ import numpy as np
 
 from config import get_config
 from nn_controller import NNController, load_tracks
-from scoring import SCORE_FLOOR
+from runlog import attach, capture
+from scoring import describe
 from testing_env import (TIMESTEP, add_race_view, best_from_saved, load_population,
                          make_ghost_env, race, is_window_closed)
 from f110_gym.envs.f110_env import F110Env
@@ -143,6 +144,8 @@ def main():
     parser.add_argument('--no-save', action='store_true', help='do not write the results csv')
     args = parser.parse_args()
     warnings.filterwarnings('ignore', message='Chosen integrator is RK4')
+    if not args.no_save:
+        capture()  # saved as a .txt beside the results csv
 
     all_tracks = load_tracks()
     if args.all:
@@ -174,19 +177,17 @@ def main():
         r, window_open = replay_track(params, hidden, t, all_tracks, max_steps, render, args.hold)
         render = render and window_open
         rows.append({'track': t, **r})
-        print(f'  score {r["score"]:8.1f}  {"crashed" if r["crashed"] else "survived":8s}  '
+        print(f'  {describe(r)}  fitness {r["fitness"]:.4f}  '
               f't={r["sim_time_s"]:6.2f}s  dist={r["distance_m"]:7.1f}m  '
-              f'median v={r["median_speed_mps"]:5.2f}m/s  laps={r["laps"]}')
+              f'median v={r["median_speed_mps"]:5.2f}m/s')
 
-    scores = np.array([max(r['score'], SCORE_FLOOR) for r in rows])
     print('\n' + '=' * 78)
-    print(f'{"track":16s}{"score":>10s}  {"result":9s}{"time s":>8s}{"dist m":>9s}{"laps":>6s}')
+    print(f'{"track":16s}{"result":>14s}{"fitness":>10s}{"time s":>9s}{"dist m":>9s}')
     for r in rows:
-        print(f'{r["track"]:16s}{r["score"]:10.1f}  {"crashed" if r["crashed"] else "survived":9s}'
-              f'{r["sim_time_s"]:8.2f}{r["distance_m"]:9.1f}{r["laps"]:6d}')
-    geom = float(np.exp(np.mean(np.log(scores))))
-    print(f'{"mean":16s}{np.mean([r["score"] for r in rows]):10.1f}')
-    print(f'{"geometric mean":16s}{geom:10.1f}   crashes: {sum(r["crashed"] for r in rows)}/{len(rows)}')
+        print(f'{r["track"]:16s}{describe(r):>14s}{r["fitness"]:10.4f}'
+              f'{r["sim_time_s"]:9.2f}{r["distance_m"]:9.1f}')
+    print(f'{"mean fitness":30s}{np.mean([r["fitness"] for r in rows]):10.4f}   '
+          f'laps completed: {sum(r["laps"] for r in rows)}/{len(rows)}')
 
     if not args.no_save:
         out = os.path.join(os.path.dirname(os.path.abspath(args.weights)),
@@ -196,7 +197,8 @@ def main():
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
-        print(f'\nSaved {out}')
+        print(f'\nSaved {out} and {out[:-4]}.txt')
+        attach(os.path.dirname(out), os.path.basename(out)[:-4] + '.txt')
 
 
 if __name__ == '__main__':

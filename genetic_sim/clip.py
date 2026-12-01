@@ -11,7 +11,7 @@ without the weights or re-simulating anything:
         steer, cmd_speed   what the net asked for (rad, m/s)
         lap                laps completed so far
         track, map_path, start_pose, max_time, hidden, params   to re-simulate it
-        crashed, score, race_score, distance_m, lap_times_s     the run's stats
+        crashed, fitness, progress_pct, distance_m, lap_times_s   the run's stats
 
 The recording drives the car with exactly the same steps as race() in
 testing_env.py, and the sim is deterministic, so a clip is the very run that
@@ -36,8 +36,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from f110_gym.envs.base_classes import RaceCar
 from nn_controller import SPEED_MAX, BatchPlanner, NNController, load_tracks
-from fast_sim import make_fast_env
-from scoring import ScoreKeeper
+from fast_sim import make_env
+from scoring import ScoreKeeper, centerline
 from testing_env import TIMESTEP, best_from_saved, is_window_closed, make_ghost_env
 
 
@@ -60,14 +60,14 @@ def record_run(params, hidden, track, all_tracks, max_steps, env=None, fast=Fals
     """
     map_path, start_pose = all_tracks[track]
     if env is None:
-        env = make_fast_env(map_path, 1) if fast else make_ghost_env(map_path, 1)
+        env = make_env(map_path, 1, fast)
     c = NNController(hidden=hidden)
     c.net.set_params(params)
 
     RaceCar.scan_simulator = env.unwrapped.scan_simulator  # this env's map; see make_ghost_env
     obs, _, _, _ = env.reset(np.array([start_pose]))
     planner = BatchPlanner([c])
-    scorer = ScoreKeeper(1, obs, TIMESTEP)
+    scorer = ScoreKeeper(1, obs, TIMESTEP, max_steps * TIMESTEP, centerline(map_path, start_pose))
     alive = scorer.alive
 
     rows = [(0.0, obs['poses_x'][0], obs['poses_y'][0], obs['poses_theta'][0],
@@ -84,19 +84,18 @@ def record_run(params, hidden, track, all_tracks, max_steps, env=None, fast=Fals
 
     (result,) = scorer.results(obs, sim_time)
     arr = np.array(rows, dtype=np.float64)
-    lap = arr[:, 7].astype(int)
-    lap_done_at = arr[1:, 0][np.diff(lap) > 0]  # sim time each lap was completed
-    lap_times = np.diff(np.concatenate([[0.0], lap_done_at]))
+    # Lap done as the scorer judged it: 0 until the lap is complete, then 1.
+    lap_times = np.array([] if result['lap_time_s'] is None else [result['lap_time_s']])
+    lap = (arr[:, 0] >= result['lap_time_s'] - 1e-9).astype(int) if len(lap_times) else np.zeros(len(arr), int)
     clip = {
         't': arr[:, 0], 'x': arr[:, 1], 'y': arr[:, 2], 'theta': arr[:, 3],
         'speed': arr[:, 4], 'steer': arr[:, 5], 'cmd_speed': arr[:, 6], 'lap': lap,
         'track': track, 'map_path': map_path, 'start_pose': np.array(start_pose),
         'max_time': max_steps * TIMESTEP, 'hidden': np.array(hidden), 'params': np.asarray(params),
-        'crashed': result['crashed'], 'score': result['score'], 'race_score': result['race_score'],
+        'crashed': result['crashed'], 'fitness': result['fitness'], 'progress_pct': result['progress_pct'],
         'distance_m': result['distance_m'], 'lap_times_s': lap_times,
     }
     result = {**result, 'lap_times_s': [round(float(x), 3) for x in lap_times],
-              'best_lap_s': round(float(lap_times.min()), 3) if len(lap_times) else None,
               'max_speed_mps': round(float(np.abs(arr[:, 4]).max()), 3),
               'mean_speed_mps': round(result['distance_m'] / max(result['sim_time_s'], 1e-9), 3)}
     return clip, result, env
@@ -125,8 +124,9 @@ def load_clip(path):
         clip[k] = str(clip[k])
     if not os.path.exists(clip['map_path'] + '.yaml'):  # project moved: find the map by track name
         clip['map_path'] = load_tracks()[clip['track']][0]
-    for k in ('max_time', 'score', 'race_score', 'distance_m'):
-        clip[k] = float(clip[k])
+    for k in ('max_time', 'fitness', 'progress_pct', 'distance_m'):
+        if k in clip:  # clips from older versions have score / race_score instead
+            clip[k] = float(clip[k])
     clip['crashed'] = bool(clip['crashed'])
     return clip
 
@@ -208,15 +208,17 @@ def _car_polygon(cx, cy, theta, size):
     return list(zip(xs, ys))
 
 
+def _lap_text(clip, i):
+    """@brief 'lap time 12.34 s' while the standing-start lap runs, 'LAP 36.53 s' once it is done."""
+    if clip['lap'][i]:
+        return f'LAP {clip["lap_times_s"][0]:.2f} s'
+    return f'lap time {clip["t"][i]:5.2f} s'
+
+
 def _hud(draw, clip, i, font, small, extra):
     """@brief Draw the text overlay for step i."""
-    lap_done = clip['t'][1:][np.diff(clip['lap']) > 0]
-    lap_start = lap_done[lap_done <= clip['t'][i]].max() if (lap_done <= clip['t'][i]).any() else 0.0
     lines = [f'{clip["track"]}   t {clip["t"][i]:6.2f} s',
-             f'speed {abs(clip["speed"][i]):4.1f} m/s   lap {clip["lap"][i] + 1}  ({clip["t"][i] - lap_start:5.2f} s)']
-    laps = [f'{x:.2f}' for x, at in zip(clip['lap_times_s'], lap_done) if at <= clip['t'][i]]
-    if laps:
-        lines.append('laps: ' + '  '.join(laps))
+             f'speed {abs(clip["speed"][i]):4.1f} m/s   ' + _lap_text(clip, i)]
     y = 8
     for k, line in enumerate(lines):
         draw.text((10, y), line, fill=TEXT, font=font if k == 0 else small)
@@ -243,7 +245,7 @@ def render_gif(clip, gif_path, fps=20, speed=2.0, width=800, png_path=None, titl
     px, py = canvas.px(clip['x'], clip['y'])
     line_w = max(2, int(round(width / 400)))
     car_size = max(9, width / 45)
-    end_note = 'CRASHED' if clip['crashed'] else 'survived'
+    end_note = 'CRASHED' if clip['crashed'] else 'LAP' if len(clip['lap_times_s']) else 'out of time'
 
     if png_path:
         still = canvas.image.copy()
@@ -300,10 +302,8 @@ def play(clip, speed=1.0, hold=True):
         x = e.cars[0].vertices[::2]
         y = e.cars[0].vertices[1::2]
         top, bottom, left, right = max(y), min(y), min(x), max(x)
-        laps = '  '.join(f'{v:.2f}' for v, at in zip(clip['lap_times_s'],
-                         clip['t'][1:][np.diff(clip['lap']) > 0]) if at <= clip['t'][i])
         e.score_label.text = (f'{clip["track"]}  t {clip["t"][i]:6.2f}s  speed {abs(clip["speed"][i]):4.1f} m/s  '
-                              f'lap {clip["lap"][i] + 1}' + (f'  laps: {laps}' if laps else ''))
+                              + _lap_text(clip, i))
         e.score_label.x = left
         e.score_label.y = top - 700
         e.left, e.right = left - 800, right + 800
@@ -326,9 +326,9 @@ def play(clip, speed=1.0, hold=True):
             env.render(mode='human_fast')
             if i == n - 1:
                 break
-        print(f'{clip["track"]}: {"crashed" if clip["crashed"] else "survived"} at {clip["t"][-1]:.2f}s, '
-              f'{clip["distance_m"]:.1f} m, laps {clip["lap"][-1]}, '
-              f'lap times {[round(float(v), 2) for v in clip["lap_times_s"]]}')
+        outcome = 'crashed' if clip['crashed'] else 'lap done' if len(clip['lap_times_s']) else 'out of time'
+        print(f'{clip["track"]}: {outcome} at {clip["t"][-1]:.2f}s, {clip["distance_m"]:.1f} m'
+              + (f', lap time {clip["lap_times_s"][0]:.2f}s' if len(clip['lap_times_s']) else ''))
         if hold:
             print('Close the window to exit.')
             while True:
@@ -364,6 +364,8 @@ def main():
 
     if args.gif:
         out = args.gif if args.gif.endswith('.gif') else args.gif + '.gif'
+        from runlog import attach
+        attach(os.path.dirname(os.path.abspath(out)) or '.', os.path.basename(out)[:-4] + '.txt')
         render_gif(clip, out, fps=args.fps, speed=args.speed if args.speed != 1.0 else 2.0,
                    width=args.width, png_path=out[:-4] + '.png')
         print(f'Saved {out} and {out[:-4]}.png')

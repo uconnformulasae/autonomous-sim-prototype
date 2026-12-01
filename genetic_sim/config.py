@@ -18,7 +18,6 @@ def get_config():
         - tracks: training tracks in order (None: every non-test track)
         - test_tracks: held-out tracks raced by the best car after every cycle
         - val_tracks: validation tracks, used only by `python run.py --grid` to compare settings
-        - score_metric: 'score' (general driving) or 'race_score' (pure speed, crash penalty)
         - shuffle_tracks: shuffle the training track order once at the start
         - load: path to a weights.npz / best.npz to start from (None: random)
         - show_track: track to render the final best car on
@@ -36,7 +35,6 @@ def get_config():
         'tracks': None,          # training tracks, in order (None: every track that is not a test track)
         'test_tracks': ['YasMarina', 'Zandvoort'],  # held out; the best car races them after every cycle
         'val_tracks': ['Monza', 'Spielberg'],  # validation set; only `run.py --grid` races it, never trained on
-        'score_metric': 'score', # what training ranks cars by: 'score' (general driving) or 'race_score' (pure speed, crash penalty)
         'shuffle_tracks': False, # shuffle the training track order once at the start
         'load': None,            # path to a weights.npz / best.npz to start from (None: random nets)
         'show_track': None,      # track to render the final best car on (None: first test track; 'none': skip)
@@ -50,8 +48,8 @@ def get_single_map_config():
 
     @return dict Settings keyed by name:
         - map: the track to master (a name from start_poses.csv)
-        - n: cars per generation (elites included)
-        - elites: best cars kept unchanged as parents; they are not re-raced (the sim is deterministic)
+        - n: cars per generation: the best car so far (kept unchanged, not re-raced: the sim is
+          deterministic) plus n - 1 slightly altered copies of it
         - sigma: starting std of the mutation noise
         - sigma_min / sigma_max: bounds the adaptive sigma stays within
         - sigma_grow: sigma is multiplied by this after a generation that beats the best ever
@@ -60,9 +58,8 @@ def get_single_map_config():
           generation tries both small and large steps (0: all children use sigma)
         - stagnation_reset: generations without a new best before sigma jumps back to `sigma`
         - mutation_rate: fraction of weights that get noise in each child
-        - crossover_rate: fraction of children that mix weights from two elites first
-        - max_time: sim seconds per race
-        - score_metric: 'race_score' (pure speed, crash penalty) or 'score' (general driving)
+        - max_time: sim seconds per race, or 'auto': long enough for one standing-start lap
+          at 5 m/s on the map (from its centerline), so the car learns the whole lap it is timed on
         - seed: seed for gen-0 nets and all mutation noise
         - load: weights .npz to start from, e.g. a generalist from run.py (None: random nets)
         - max_gens: stop after this many generations (None: run until Ctrl+C or max_minutes)
@@ -76,7 +73,6 @@ def get_single_map_config():
     return {
         'map': 'Budapest',
         'n': 300,
-        'elites': 10,
         'sigma': 0.05,
         'sigma_min': 0.002,
         'sigma_max': 0.3,
@@ -85,9 +81,7 @@ def get_single_map_config():
         'sigma_spread': 0.7,
         'stagnation_reset': 80,
         'mutation_rate': 1.0,
-        'crossover_rate': 0.0,
-        'max_time': 60.0,
-        'score_metric': 'race_score',
+        'max_time': 'auto',
         'seed': 0,
         'load': None,
         'max_gens': None,
