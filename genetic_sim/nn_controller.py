@@ -65,7 +65,7 @@ def load_tracks():
 
 # Vehicle limits, taken from the env's default params.
 S_MIN, S_MAX = -0.4189, 0.4189  # steering angle (rad)
-SPEED_MIN, SPEED_MAX = 0.5, 8.0  # commanded speed (m/s); capped below v_max for a sane draft
+SPEED_MIN, SPEED_MAX = 0.5, 18.0  # commanded speed (m/s); capped below v_max for a sane draft
 LIDAR_MAX_RANGE = 30.0  # m, scanner max range
 NUM_BEAMS = 108  # LiDAR beams per scan; ray casting dominates run time, so fewer is much faster (the env's default is 1080)
 LIDAR_BINS = 54  # network inputs; NUM_BEAMS must be a multiple of this
