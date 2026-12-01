@@ -26,14 +26,8 @@ Commands below are the same on every system except where a table shows one colum
 ### 1. Clone the repository
 
 ```bash
-git clone --recurse-submodules https://github.com/uconnformulasae/autonomous-sim-prototype
+git clone [https://github.com/uconnformulasae/autonomous-sim-prototype](https://github.com/uconnformulasae/autonomous-sim-prototype)
 cd autonomous-sim-prototype
-```
-
-The race tracks live in a git submodule (`genetic_sim/maps/f1tenth_racetracks`). A plain `git clone` leaves that folder empty, so use `--recurse-submodules` as above. If you already cloned without it, run this from inside the repository:
-
-```bash
-git submodule update --init --recursive
 ```
 
 ### 2. Create the virtual environment
@@ -104,7 +98,7 @@ Output goes to `genetic_sim/runs/genetic_<timestamp>/`, rewritten every generati
 | File | Contents |
 |---|---|
 | `config.json` | The settings the run used |
-| `history.csv`, `generations.csv` | Best and mean score per generation; every car's score |
+| `history.csv`, `generations.csv` | Best and mean fitness per generation, the best car's lap time per track; every car's fitness |
 | `test.csv` | Test-track results after each cycle |
 | `best.npz` | Best car of the latest generation |
 | `best_cycleN.npz` | Best car at the end of cycle N |
@@ -142,6 +136,109 @@ Closing the window ends the visuals; the remaining tracks are still scored witho
 
 A typical workflow is: grid search, copy the best settings into `config.py`, train, replay `best.npz` with `--val` to check it generalises, then `--resume` to train further.
 
+### How a race is scored
+
+Every race, in every script, is **one standing-start lap**. All cars start at rest on the start line. Each one drives until it **completes the lap** or **crashes**, and the race ends when every car has stopped or `max_time` runs out. Training doesn't drive past the line, so no time goes to a second lap.
+
+Cars are ranked by one simple rule:
+
+1. **While no car completes the lap**, the car that got **furthest along the track** is the best. Crashing or running out of time makes no difference; only progress counts.
+2. **As soon as any car completes the lap**, finishing takes precedence: every finisher beats every non-finisher.
+3. **Among finishers**, the **fastest lap** is the best.
+
+The best car of each generation is the parent of the next one.
+
+"Furthest along the track" is measured along the track's centerline, not by distance driven, so weaving doesn't count and driving backwards counts against it. The same measure guards the finish line. The gym counts a lap whenever a car re-enters the narrow start zone, so a car could otherwise U-turn and come straight back for a fake lap. A lap only counts if the car has made at least half a lap of forward progress when it gets there.
+
+The rule is folded into one number per race, its **fitness**, which appears in the logs:
+
+| Result | Fitness |
+|---|---|
+| Didn't finish | Fraction of the lap driven, from 0 to 1 (e.g. `0.62` = got 62% of the way round) |
+| Finished | 1 + the fraction of the race time left when it crossed the line, so above 1, and higher for a faster lap |
+
+Sorting by fitness is exactly the rule above. `run.py` races several tracks per generation and averages a car's fitness over them. Results show each race as `lap 36.53s`, or as how far the car got and how it ended (`62% crash`, `80% time`). The scoring lives in `genetic_sim/scoring.py`.
+
+### 6. Master a single track
+
+`train_map.py` is the specialist counterpart to `run.py`: it races one track over and over, as many generations as fast as it can, to make the car as fast as possible on that track alone. Settings live in `get_single_map_config()` in `config.py`.
+
+```
+python genetic_sim/train_map.py                                          # config map, until Ctrl+C
+python genetic_sim/train_map.py --map Monza --minutes 30                 # or --gens 500
+python genetic_sim/train_map.py --load genetic_sim/runs/genetic_<timestamp>/best.npz   # specialise a generalist
+python genetic_sim/train_map.py --resume genetic_sim/runs/single_Budapest_<timestamp>  # continue exactly
+```
+
+Each generation keeps only the **single best car** so far, unchanged (it isn't raced again: the sim is deterministic, so its fitness is already known). The other `n - 1` cars are all slightly altered copies of it: its weights plus random noise. If one of them beats the best, it becomes the new best that the next generation is built from. Each child gets its own noise size around an adaptive `sigma`, which grows after a new best and shrinks otherwise to fine-tune, and resets after `stagnation_reset` generations without progress.
+
+Each generation's line shows the **speed factor**: simulated driving time (every car's race time, summed) divided by wall time, e.g. `x2,400 realtime` means 2,400 seconds of driving were simulated per real second. The running average and total hours driven are shown next to it, and logged in `history.csv` and `summary.json`. `run.py` prints the same factor.
+
+**Fast sim.** Training races (`train_map.py` and `run.py`) run in `fast_sim.py`, which steps every car in one compiled loop instead of the gym's per-car Python loop, typically 3–10x faster. It calls the gym's own compiled physics and LiDAR functions and reproduces the gym env bit for bit. Two safeguards keep it trustworthy:
+
+- `python genetic_sim/fast_sim.py --verify` runs the gym env and the fast sim side by side. It compares every observation field (scans, poses, speeds, yaw rates, collisions, lap counts, lap times) and the done flag at every step. The cars include scripted ones that complete several laps, cars that crash, and random nets, and whole `race()` results are compared too. On success it records a fingerprint of the gym code in `genetic_sim/fast_sim_verified.json` (keep that file in git).
+- Before training, both scripts check that fingerprint, then run a quick side-by-side check on the training track on your machine (a few seconds). If the gym code has changed or anything differs, training uses the gym env and prints why. The first line of output says which sim is in use (`Sim: fast ...` or `Sim: GYM ENV ...`), and `summary.json` records it.
+
+After editing anything in `gym/f110_gym` or the env setup in `testing_env.py`, run `--verify` again; until then training uses the slower gym env. Rendering always uses the gym env.
+
+Everything is saved after every generation in `genetic_sim/runs/single_<map>_<timestamp>/`, so Ctrl+C loses at most the generation in progress:
+
+| File | Contents |
+|---|---|
+| `checkpoint.npz` | Full training state (best car, its fitness, sigma, generation, RNG). `--resume` continues bit-for-bit as if never stopped |
+| `best.npz` | Best car ever, in the usual weights format (works with `replay.py`, `testing_env.py --load`, `load`) |
+| `best_stats.json` | Its fitness, lap time or how far it got, distance, speeds and the generation it appeared in |
+| `best_run.npz` | Replayable clip of its run: pose, speed and commands at every step |
+| `best_run.png` / `best_run.gif` | Picture / animation of that run, trail coloured by speed (GIF written when training stops) |
+| `history.csv` | One row per generation: best, means, crash rate, sigma, races per second |
+| `improvements.csv`, `improvements/` | Every new best ever, with its weights |
+| `summary.json` | Totals for the run, written when training stops |
+
+**Specialist lap times and the general model.** When `train_map.py` finishes, its best car runs a standard **time trial**: one **standing-start lap**, alone, from rest on the start pose. The timer starts at the launch and stops when the car crosses the line again (or the car crashes, or runs out of time: one lap at 4 m/s). Every lap time in the project is measured this way. If that lap beats the track's current reference, the car becomes the track's **specialist**, saved in `genetic_sim/runs/specialists/` (`specialists.json` plus the weights). A slower run never replaces a faster reference. By default specialist races last long enough for one lap at 5 m/s (`max_time: 'auto'`), so the car learns the whole lap it is timed on.
+
+When `run.py` finishes, its final best car runs the same time trial on every track that has a specialist. The specialist is re-run too, so both times come from identical conditions. The gaps are printed and saved as `lap_comparison.csv` in the run folder:
+
+```
+Lap times, general model vs track specialists (one standing-start lap each)
+  track          set        general  specialist     delta  off pace
+  IMS            test        55.20s      36.40s   +18.80s    +51.6%
+  general model lapped 1/1 tracks, on average +18.80s (+51.6%) off the specialists
+```
+
+A track the general model doesn't lap shows `no lap (crashed at 12 m)`. Compare any saved weights, or list the reference times:
+
+```
+python genetic_sim/benchmark.py genetic_sim/runs/genetic_<timestamp>/best.npz
+python genetic_sim/benchmark.py --list
+```
+
+Watch a clip with `clip.py` (no physics needed, it replays the recorded poses):
+
+```
+python genetic_sim/clip.py genetic_sim/runs/single_Budapest_<timestamp>/best_run.npz             # sim window
+python genetic_sim/clip.py genetic_sim/runs/single_Budapest_<timestamp>/best_run.npz --speed 3
+python genetic_sim/clip.py genetic_sim/runs/single_Budapest_<timestamp>/best_run.npz --gif out.gif
+python genetic_sim/clip.py genetic_sim/runs/genetic_<timestamp>/best.npz --track Budapest          # record from any weights
+```
+
+### Everything is saved in the run folder
+
+You never need to keep the terminal open or scroll back. Every script writes what it prints
+(settings, each generation, test results, the lap-time comparison, the final summary, warnings,
+and the error if it crashes) to a text file in the folder it creates, flushed line by line so
+it is complete even after Ctrl+C:
+
+| script | saved to |
+|---|---|
+| `run.py` | `runs/genetic_<timestamp>/console.txt`, plus `lap_comparison.txt/.csv` |
+| `run.py --grid` | `runs/gridsearch_<timestamp>/console.txt` |
+| `train_map.py` | `runs/single_<map>_<timestamp>/console.txt` (a resumed run appends under a new header) |
+| `testing_env.py` | `runs/<map>_<timestamp>/console.txt` |
+| `replay.py` | `replay_<name>_<timestamp>.txt` beside the weights (with the `.csv`) |
+| `benchmark.py` | `lap_comparison_<timestamp>.txt/.csv` and `..._console.txt` beside the weights |
+| `fast_sim.py --verify` | `runs/verify_<timestamp>/console.txt` |
+| `clip.py --gif out.gif` | `out.txt` beside the gif |
+
 ## Documentation
 
 ### Read Write-ups
@@ -175,4 +272,3 @@ You can also double-click `index.html` in Finder or File Explorer. If search or 
 | Folder `gym_env` already exists and has `bin/` instead of `Scripts/` | It was made on Linux/macOS (or WSL). It cannot run on Windows; use another folder name. |
 | macOS (Big Sur+) with rendering on: `ImportError: Can't find framework /System/Library/Frameworks/OpenGL.framework` | Run `pip install pyglet==1.5.20`. |
 | `f110-gym requires pyglet<1.5, but you have pyglet 1.5.20` | Safe to ignore; the environment should still work. |
-| Linux / WSL: GLU or OpenGL library not found (e.g. `ImportError: Library "GLU" not found`) | These are system libraries, not Python packages, so `pip` cannot install them. Run `sudo apt update && sudo apt install -y libglu1-mesa libgl1 libgl1-mesa-dri freeglut3-dev mesa-utils`, then retry. If rendering still fails, try `export LIBGL_ALWAYS_SOFTWARE=1`, and on WSL run `wsl --update` so the display (WSLg) works. |

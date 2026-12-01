@@ -5,12 +5,14 @@
 This file is the genetic algorithm and the run logs: the track schedule, mutation,
 the generation loop, and the grid search that repeats it for several configs.
 Racing the cars in parallel lives in parallel.py, the race itself in
-testing_env.py, the score in scoring.py and the settings in config.py.
+testing_env.py, the ranking in scoring.py and the settings in config.py.
 
 Each generation races a population of n cars on a group of tracks at once (the
-races are split over worker processes, see parallel.py). A car's
-score for the generation is the geometric mean of its scores across the tracks in
-the group (scoring.combine_scores). The best car then seeds the next generation:
+races are split over worker processes, see parallel.py). On each track a car
+gets a fitness (scoring.py: a completed lap beats no lap, the faster lap wins,
+and without a lap the furthest along the track wins). Its fitness for the
+generation is the mean over the tracks in the group (scoring.combine_fitness).
+The best car then seeds the next generation:
 
     car 0        the best car, unchanged (so the best never gets worse)
     cars 1..n-1  copies of the best car with small Gaussian noise on the weights
@@ -36,9 +38,9 @@ Outputs, in runs/genetic_<timestamp>/ (rewritten every generation, so a run
 stopped with Ctrl+C keeps everything up to the last finished generation):
     config.json        the settings the run used
     run_info.json      track order, group count, total generations, net size
-    history.csv        one row per generation: tracks, best/mean score, per-track
-                       score of the best car
-    generations.csv    one row per car per generation, with per-track scores
+    history.csv        one row per generation: tracks, best/mean fitness, per-track
+                       fitness and lap time of the best car
+    generations.csv    one row per car per generation, with per-track fitness
     best.npz           best car of the latest generation, in the weights.npz
                        format, so it can be watched with
                        python testing_env.py --load runs/<run>/best.npz --map Monza
@@ -79,10 +81,13 @@ for _var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
 
 import numpy as np
 
+from benchmark import compare_with_specialists
 from config import get_config, get_grid
+from fast_sim import check_before_training
 from nn_controller import HERE, NNController, load_tracks
 from parallel import Racer
-from scoring import combine_scores
+from runlog import attach, capture
+from scoring import combine_fitness, describe
 from testing_env import (TIMESTEP, best_from_saved, load_population, make_population,
                          show_best, write_population)
 
@@ -215,8 +220,8 @@ def evolve(racer, args, track_names, all_tracks, population, hidden, rng, key=0)
     @param hidden      Hidden layer sizes.
     @param rng         numpy Generator for the mutation noise.
     @param key         Distinguishes this run's worker env caches from other runs'.
-    @yield SimpleNamespace with gen, group, cycle, tracks, per_track, scores,
-           geom_mean, best (index), best_params, population (the one just raced)
+    @yield SimpleNamespace with gen, group, cycle, tracks, per_track, fit (per track),
+           fitness (mean), best (index), best_params, population (the one just raced)
            and wall (seconds).
     """
     k = args.tracks_per_group
@@ -227,11 +232,11 @@ def evolve(racer, args, track_names, all_tracks, population, hidden, rng, key=0)
         tracks = track_group(track_names, group % n_groups, k)
         start = time.time()
         per_track = racer.race((key, group), tracks, all_tracks, population, hidden, max_steps)
-        scores, geom_mean = combine_scores(per_track, tracks, args.score_metric)
-        best = int(np.argmax(geom_mean))
+        fit, fitness = combine_fitness(per_track, tracks)
+        best = int(np.argmax(fitness))
         best_params = population[best].copy()
         yield SimpleNamespace(gen=gen, group=group, cycle=gen // gens_per_cycle, tracks=tracks,
-                              per_track=per_track, scores=scores, geom_mean=geom_mean,
+                              per_track=per_track, fit=fit, fitness=fitness,
                               best=best, best_params=best_params, population=population,
                               wall=time.time() - start)
         population = mutate(best_params, args.n, args.sigma, args.mutation_rate, rng)
@@ -268,12 +273,13 @@ def csv_headers(k):
     @return dict {file name: header list}.
     """
     return {
-        'test.csv': ['cycle', 'gen', 'track', 'score', 'crashed', 'sim_time_s',
+        'test.csv': ['cycle', 'gen', 'track', 'fitness', 'lap_time_s', 'progress_pct', 'crashed', 'sim_time_s',
                      'distance_m', 'median_speed_mps', 'laps'],
-        'history.csv': ['gen', 'group', 'tracks', 'best_car', 'best_score', 'mean_score',
-                        'best_track_scores', 'best_laps', 'best_crashes', 'wall_time_s'],
-        'generations.csv': ['gen', 'car', 'geom_mean'] + [f'track{i}' for i in range(k)] +
-                           [f'score{i}' for i in range(k)] + [f'crashed{i}' for i in range(k)],
+        'history.csv': ['gen', 'group', 'tracks', 'best_car', 'best_fitness', 'mean_fitness',
+                        'best_track_fitness', 'best_lap_times_s', 'best_crashes', 'wall_time_s', 'sim_s',
+                        'speed_factor'],
+        'generations.csv': ['gen', 'car', 'fitness'] + [f'track{i}' for i in range(k)] +
+                           [f'fitness{i}' for i in range(k)] + [f'crashed{i}' for i in range(k)],
     }
 
 
@@ -324,7 +330,7 @@ def append_csv(run_dir, name, k, rows):
         w.writerows(rows)
 
 
-def log_generation(run_dir, gen, group, tracks, per_track, scores, geom_mean, best, wall):
+def log_generation(run_dir, gen, group, tracks, per_track, fit, fitness, best, wall):
     """@brief Print the generation's summary line and append it to history.csv and generations.csv.
 
     @param run_dir   Run directory.
@@ -332,30 +338,31 @@ def log_generation(run_dir, gen, group, tracks, per_track, scores, geom_mean, be
     @param group     Track group number.
     @param tracks    Tracks raced this generation.
     @param per_track Results from Racer.race().
-    @param scores    Per-track scores (tracks, cars).
-    @param geom_mean Ranking score per car.
+    @param fit       Per-track fitness (tracks, cars).
+    @param fitness   Ranking fitness per car (mean over the tracks).
     @param best      Index of the best car.
     @param wall      Wall-clock seconds the generation took.
     """
     best_runs = [per_track[t][best] for t in tracks]
-    print(f'gen {gen:4d}  [{", ".join(tracks)}]  best car {best:3d}  geom_mean {geom_mean[best]:8.1f}  '
-          f'(mean {geom_mean.mean():7.1f})  per track: '
-          + '  '.join(f'{s:7.1f}{"x" if r["crashed"] else " "}'
-                      for s, r in zip(scores[:, best], best_runs))
-          + f'  {wall:5.1f}s')
+    # driving time simulated this generation (every car, every track) over wall time
+    sim_s = sum(r['sim_time_s'] for t in tracks for r in per_track[t])
+    print(f'gen {gen:4d}  [{", ".join(tracks)}]  best car {best:3d}  fitness {fitness[best]:.4f}  '
+          f'(mean {fitness.mean():.4f})  per track: '
+          + '  '.join(f'{describe(r):>12s}' for r in best_runs)
+          + f'  {wall:5.1f}s  x{sim_s / wall:,.0f} realtime')
 
     k = len(tracks)
     append_csv(run_dir, 'history.csv', k, [[
-        gen, group, '|'.join(tracks), best, round(geom_mean[best], 3), round(geom_mean.mean(), 3),
-        '|'.join(f'{s:.3f}' for s in scores[:, best]),
-        '|'.join(str(r['laps']) for r in best_runs),
+        gen, group, '|'.join(tracks), best, round(fitness[best], 6), round(fitness.mean(), 6),
+        '|'.join(f'{s:.6f}' for s in fit[:, best]),
+        '|'.join('' if r['lap_time_s'] is None else str(r['lap_time_s']) for r in best_runs),
         '|'.join(str(int(r['crashed'])) for r in best_runs),
-        round(wall, 2)]])
+        round(wall, 2), round(sim_s, 2), round(sim_s / wall, 1)]])
     append_csv(run_dir, 'generations.csv', k, (
-        [gen, car, round(geom_mean[car], 3)] + tracks +
-        [round(s, 3) for s in scores[:, car]] +
+        [gen, car, round(fitness[car], 6)] + tracks +
+        [round(s, 6) for s in fit[:, car]] +
         [int(per_track[t][car]['crashed']) for t in tracks]
-        for car in range(len(geom_mean))))
+        for car in range(len(fitness))))
 
 
 def save_generation(run_dir, population, best_params, best_history, hidden):
@@ -400,9 +407,9 @@ def run_test(racer, cache_key, cycle, gen, params, hidden, test_tracks, all_trac
     rows = []
     for t in test_tracks:
         r = per_track[t][0]
-        print(f'      {t:14s} score {r["score"]:8.1f}  {"crashed" if r["crashed"] else "survived":8s}  '
-              f't={r["sim_time_s"]:6.2f}s  dist={r["distance_m"]:7.1f}m  laps={r["laps"]}')
-        rows.append([cycle + 1, gen, t, r['score'], int(r['crashed']), r['sim_time_s'],
+        print(f'      {t:14s} {describe(r):>12s}  fitness {r["fitness"]:.4f}  '
+              f't={r["sim_time_s"]:6.2f}s  dist={r["distance_m"]:7.1f}m')
+        rows.append([cycle + 1, gen, t, r['fitness'], r['lap_time_s'], r['progress_pct'], int(r['crashed']), r['sim_time_s'],
                      r['distance_m'], r['median_speed_mps'], r['laps']])
     append_csv(run_dir, 'test.csv', 0, rows)
 
@@ -434,6 +441,7 @@ def train(racer, args, track_names, all_tracks, key=0, log=False):
                 'total_generations': total_gens, 'hidden': hidden}
     if log:
         run_dir = init_run(args, track_names, n_groups, total_gens, hidden)
+        attach(run_dir)  # everything printed so far and from now on also goes to console.txt
         if len(track_names) % k:
             print(f'Note: {len(track_names)} training tracks do not split evenly into groups of {k}; '
                   f'the last group wraps round to the first tracks.')
@@ -451,7 +459,7 @@ def train(racer, args, track_names, all_tracks, key=0, log=False):
             ensure_run_dir(run_dir, args, run_info)
             # weights first: a logging failure must never cost the trained car
             save_generation(run_dir, g.population, g.best_params, best_history, hidden)
-            log_generation(run_dir, g.gen, g.group, g.tracks, g.per_track, g.scores, g.geom_mean,
+            log_generation(run_dir, g.gen, g.group, g.tracks, g.per_track, g.fit, g.fitness,
                            g.best, g.wall)
             if (g.gen + 1) % gens_per_cycle == 0:
                 run_test(racer, ('test', g.cycle), g.cycle, g.gen, g.best_params, hidden,
@@ -484,13 +492,13 @@ def validate(racer, base, params, hidden, all_tracks, key):
     @param hidden     Hidden layer sizes.
     @param all_tracks Result of load_tracks().
     @param key        Env cache key.
-    @return tuple (geometric-mean score, per-track result dicts).
+    @return tuple (mean fitness, per-track result dicts).
     """
     val = base['val_tracks']
     per_track = racer.race(key, val, all_tracks, params[None, :], hidden,
                            int(base['max_time'] / TIMESTEP))
-    _, geom_mean = combine_scores(per_track, val, base.get('score_metric', 'score'))
-    return float(geom_mean[0]), [per_track[t][0] for t in val]
+    _, fitness = combine_fitness(per_track, val)
+    return float(fitness[0]), [per_track[t][0] for t in val]
 
 
 def grid_search(racer, base, grid, track_names, all_tracks):
@@ -508,6 +516,7 @@ def grid_search(racer, base, grid, track_names, all_tracks):
     combos = grid_combos(grid, base)
     run_dir = os.path.join(HERE, 'runs', f'gridsearch_{time.strftime("%Y%m%d_%H%M%S")}')
     os.makedirs(run_dir)
+    attach(run_dir)
 
     def log(msg):
         print(msg)
@@ -521,15 +530,15 @@ def grid_search(racer, base, grid, track_names, all_tracks):
         start = time.time()
         trained = train(racer, SimpleNamespace(**{**base, **combo}), track_names, all_tracks, key=i)
         score, results = validate(racer, base, trained.best_params, trained.hidden, all_tracks, ('val', i))
-        per_track = '  '.join(f'{t}:{r["score"]:.1f}{"x" if r["crashed"] else ""}'
+        per_track = '  '.join(f'{t}:{describe(r)}'
                               for t, r in zip(base['val_tracks'], results))
-        log(f'[{i + 1}/{len(combos)}] {combo}  val {score:.1f}  {per_track}  ({time.time() - start:.0f}s)')
+        log(f'[{i + 1}/{len(combos)}] {combo}  val {score:.4f}  {per_track}  ({time.time() - start:.0f}s)')
         if best_score is None or score > best_score:
             best_score, best_combo = score, combo
             with open(os.path.join(run_dir, 'best_config.json'), 'w') as f:
                 json.dump({**base, **combo, 'val_score': score}, f, indent=2)
             write_population(os.path.join(run_dir, 'best.npz'), trained.best_params[None, :], trained.hidden)
-    log(f'\nIDEAL SETTINGS (val {best_score:.1f}): '
+    log(f'\nIDEAL SETTINGS (val {best_score:.4f}): '
         + ', '.join(f'{k}={best_combo[k]!r}' for k in grid) + f'\nSaved to {run_dir}')
 
 
@@ -559,6 +568,7 @@ def main():
                         help='start from saved weights (.npz) as the parents, using the exact '
                              'settings of the run they came from')
     cli = parser.parse_args()
+    capture()  # kept in memory until the run folder exists, then written to console.txt there
     use_grid = cli.grid
     if use_grid and cli.resume:
         fail('--resume and --grid cannot be combined')
@@ -583,15 +593,21 @@ def main():
         max_races = args.n * args.tracks_per_group
 
     try:
-        with Racer(args.workers, max_races) as racer:
+        fast = check_before_training(track_names, all_tracks)
+        with Racer(args.workers, max_races, fast=fast) as racer:
             if use_grid:
                 grid_search(racer, base, grid, track_names, all_tracks)
                 return
             result = train(racer, args, track_names, all_tracks, log=True)
     except KeyboardInterrupt:
-        print('\nStopped. Everything up to the last finished generation is saved in the run directory.')
+        print('\nStopped. Everything up to the last finished generation is saved in the run directory.\n'
+              'Compare its best car with the track specialists: python benchmark.py runs/<run>/best.npz')
         return
     print(f'{result.gens} generations saved to {result.run_dir}')
+    # Lap times of the final best car vs each track's specialist (train_map.py): lap_comparison.txt/.csv.
+    compare_with_specialists(result.best_params, result.hidden, all_tracks, result.run_dir, fast,
+                             {'train': track_names, 'test': args.test_tracks,
+                              'val': getattr(args, 'val_tracks', None) or []})
 
     if args.show_track != 'none':
         show_track = args.show_track or (args.test_tracks[0] if args.test_tracks else track_names[0])
