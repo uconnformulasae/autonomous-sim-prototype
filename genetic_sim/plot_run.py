@@ -2,8 +2,15 @@
 @file plot_run.py
 @brief Plot how a training run improved: scores and crash rates per generation, track and cycle.
 
-Reads the csv files run.py writes into runs/<run>/ (history.csv, generations.csv,
-test.csv, config.json, run_info.json) and saves PNGs to runs/<run>/plots/:
+Single-track runs (train_map.py, runs/single_<map>_<timestamp>/) get one figure,
+made automatically when the run ends:
+
+    progress.png  the best car by generation, on two y-axes that never overlap:
+                  until the first lap, how much of the lap it completed (%); from
+                  the generation of the first lap on, its lap time (s)
+
+Multi-track runs: reads the csv files run.py writes into runs/<run>/ (history.csv,
+generations.csv, test.csv, config.json, run_info.json) and saves PNGs to runs/<run>/plots/:
 
     scores.png    one subplot per track: the best car's score at the last generation on that
                   track in each cycle, plotted against cycle number
@@ -13,7 +20,7 @@ test.csv, config.json, run_info.json) and saves PNGs to runs/<run>/plots/:
                   tracks, per cycle
     test.png     the held-out test tracks after every cycle: score and crashed or not
 
-    python plot_run.py                      newest run in runs/
+    python plot_run.py                      newest run in runs/ (either kind)
     python plot_run.py runs/<run>           a given run (works on a run that is still going)
     python plot_run.py runs/<run> --show    also open the PNGs in your image viewer
 
@@ -28,6 +35,12 @@ import os
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Chart colours (a validated colour-blind-safe pair; text stays in the ink colours).
+PROGRESS_COLOUR = '#257de0'   # blue: completion of the lap before the first finish
+LAP_COLOUR = '#f47230'        # orange: lap time from the first finish on
+INK, INK_2 = '#191919', '#666666'   # primary text, secondary text (ticks, axis titles)
+AXIS, GRID = '#c2c2c2', '#e7e7e7'
 
 
 def newest_run():
@@ -315,15 +328,148 @@ def plot_test(run, out):
     return True
 
 
+def is_single_map(run_dir):
+    """@brief Whether a run folder was made by train_map.py (one track) rather than run.py."""
+    return not os.path.exists(os.path.join(run_dir, 'run_info.json')) and \
+        os.path.exists(os.path.join(run_dir, 'checkpoint.npz'))
+
+
+def load_single_map(run_dir):
+    """@brief A train_map.py run's best car by generation, from its history.csv.
+
+    The history logs the best car so far (as the console does), so both series
+    only ever improve: completion rises, lap time falls.
+
+    @param run_dir Run folder.
+    @return dict track, gens (G,), progress_pct (G,), lap_s (G,; NaN before the first lap).
+    """
+    rows = read_csv(os.path.join(run_dir, 'history.csv'))
+    if rows and 'best_lap_s' not in rows[0]:
+        raise SystemExit(f'{run_dir} was made by an older version (no lap times in its history.csv)')
+    with open(os.path.join(run_dir, 'config.json')) as f:
+        track = json.load(f).get('map', os.path.basename(run_dir))
+    return {
+        'track': track,
+        'gens': np.array([int(r['gen']) for r in rows]),
+        'progress_pct': np.array([float(r['best_progress_pct']) for r in rows]),
+        'lap_s': np.array([float(r['best_lap_s']) if r['best_lap_s'] else np.nan for r in rows]),
+    }
+
+
+def plot_progress(run, out):
+    """@brief The best car by generation: completion % until the first lap, then lap time.
+
+    Two y-axes, but the series never share a generation's x position except the
+    one where the first lap happens: completion climbs to 100 % there and stops,
+    and the lap time starts. Both are steps, since the best car only changes when
+    a better one appears.
+
+    @param run Result of load_single_map().
+    @param out Output png path.
+    """
+    import matplotlib.pyplot as plt
+    gens, prog, lap = run['gens'], run['progress_pct'], run['lap_s']
+    lapped = np.flatnonzero(~np.isnan(lap))
+    first = int(lapped[0]) if len(lapped) else None   # row of the first lap
+
+    fig, ax_p = plt.subplots(figsize=(10, 5.4))
+    ax_p.set_facecolor('white')
+    axes = []                                          # (axis, label) of each series drawn
+
+    def style(ax, side):
+        for name, spine in ax.spines.items():
+            spine.set_visible(name in ('bottom', side))
+            spine.set_color(AXIS)
+        ax.tick_params(colors=INK_2, labelsize=9, length=3)
+
+    span = max(gens[-1] - gens[0], 1)
+    x_end = gens[-1] + max(1, 0.01 * span)             # right edge; the last value is held to it
+
+    def side(x):  # put a label right of its point in the left part of the chart, else left of it
+        return 'left' if x < gens[0] + 0.7 * span else 'right'
+
+    def label(ax, x, y, text, colour, dy=10, ha='left'):
+        ax.plot([x], [y], 'o', ms=8, color=colour, mec='white', mew=2, zorder=4, clip_on=False)
+        ax.annotate(text, (x, y), textcoords='offset points', xytext=(8 if ha == 'left' else -8, dy),
+                    ha=ha, va='bottom' if dy > 0 else 'top', fontsize=9, color=INK)
+
+    if first != 0:                                     # a completion phase exists
+        end = len(gens) if first is None else first
+        x = np.append(gens[:end], gens[first] if first is not None else x_end)
+        y = np.append(prog[:end], 100.0 if first is not None else prog[-1])
+        ax_p.plot(x, y, drawstyle='steps-post', lw=2, color=PROGRESS_COLOUR, label='lap completed (%)')
+        ax_p.set_ylim(0, 108)
+        ax_p.set_yticks(range(0, 101, 20))
+        ax_p.set_ylabel('lap completed by the best car (%)', color=INK_2, fontsize=10)
+        style(ax_p, 'left')
+        k = end - 1                                    # the best completion before any lap
+        if first is None or gens[first] - gens[0] >= 0.08 * span:  # else too cramped: the subtitle has it
+            label(ax_p, x[k], y[k], f'{y[k]:.0f}%' + (' (no lap yet)' if first is None else ''),
+                  PROGRESS_COLOUR, dy=-10, ha='right' if first is not None and k > 0 else side(x[k]))
+        axes.append(ax_p)
+
+    if first is not None:                              # a lap-time phase exists
+        ax_l = ax_p.twinx() if first != 0 else ax_p
+        x, y = gens[first:], lap[first:]
+        ax_l.plot(np.append(x, x_end), np.append(y, y[-1]), drawstyle='steps-post', lw=2, color=LAP_COLOUR, label='best lap time (s)')
+        lo, hi = np.nanmin(y), np.nanmax(y)
+        pad = max(0.05 * (hi - lo), 0.2)
+        ax_l.set_ylim(lo - 2 * pad, hi + 4 * pad)
+        ax_l.set_ylabel('best lap time (s), lower is faster', color=INK_2, fontsize=10)
+        if ax_l is not ax_p:
+            ax_l.yaxis.set_label_position('right')
+        style(ax_l, 'right' if ax_l is not ax_p else 'left')
+        label(ax_l, x[0], y[0], f'first lap  {y[0]:.2f} s  (gen {x[0]})', LAP_COLOUR, dy=8, ha=side(x[0]))
+        bi = int(np.nanargmin(y))
+        if bi != 0:
+            label(ax_l, x[bi], y[bi], f'best  {y[bi]:.2f} s  (gen {x[bi]})', LAP_COLOUR, dy=-10, ha=side(x[bi]))
+        if first != 0:
+            ax_p.axvline(gens[first], color=AXIS, lw=1, ls=(0, (4, 3)), zorder=1)
+        axes.append(ax_l)
+
+    ax_p.set_xlabel('generation', color=INK_2, fontsize=10)
+    ax_p.set_xlim(gens[0], x_end)
+    ax_p.xaxis.get_major_locator().set_params(integer=True)
+    handles = [h for a in axes for h in a.get_lines() if not h.get_label().startswith('_')]
+    if len(handles) > 1:                               # one series is named by its axis label
+        ax_p.legend(handles, [h.get_label() for h in handles], loc='lower left', frameon=False,
+                    fontsize=9, ncol=2, bbox_to_anchor=(0, 1.0), borderaxespad=0.3,
+                    labelcolor=INK, handlelength=1.6)
+
+    if first is None:
+        sub = f'{len(gens)} generations, no lap completed yet (best got {prog.max():.0f}% of the way round)'
+    else:
+        b = first + int(np.nanargmin(lap[first:]))
+        before = f' (best before it: {prog[first - 1]:.0f}%)' if first > 0 else ''
+        sub = (f'{len(gens)} generations, first lap at generation {gens[first]}{before}, '
+               f'best lap {lap[b]:.2f} s at generation {gens[b]}')
+    fig.suptitle(f'{run["track"]}: best car by generation', x=0.06, y=0.985, ha='left',
+                 fontsize=13, color=INK)
+    fig.text(0.06, 0.925, sub, ha='left', fontsize=9.5, color=INK_2)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(out, dpi=150, facecolor='white')
+
+
 def make_plots(run_dir):
     """@brief Make every figure for a run and save them to <run_dir>/plots/ (no windows).
 
-    @param run_dir Run folder.
+    @param run_dir Run folder (from run.py or train_map.py).
     @return str The plots folder, or None if the run has no finished generation yet.
     """
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
+    if is_single_map(run_dir):
+        run = load_single_map(run_dir)
+        if not len(run['gens']):
+            return None
+        out_dir = os.path.join(run_dir, 'plots')
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            plot_progress(run, os.path.join(out_dir, 'progress.png'))
+        finally:
+            plt.close('all')
+        return out_dir
     run = load_run(run_dir)
     if not run['history']:
         return None
@@ -353,7 +499,7 @@ def main():
     print(f'saved plots to {out_dir}')
     if args.show:
         import webbrowser
-        for name in ('overview', 'scores', 'crashes', 'test'):
+        for name in ('progress', 'overview', 'scores', 'crashes', 'test'):
             path = os.path.join(out_dir, f'{name}.png')
             if os.path.exists(path):
                 webbrowser.open(path)

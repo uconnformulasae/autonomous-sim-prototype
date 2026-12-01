@@ -43,6 +43,8 @@ or a crash loses at most the generation in progress):
     improvements.csv   one row per new best ever
     improvements/      weights of every new best ever (gen_XXXXX.npz)
     summary.json       totals for the whole run, written when training stops
+    plots/progress.png the best car by generation: % of the lap completed until the first
+                       lap, then lap time (needs matplotlib; remake it with plot_run.py)
 
     python train_map.py                                  # settings from config.get_single_map_config()
     python train_map.py --map Monza --minutes 30
@@ -411,6 +413,22 @@ def finish(run_dir, args, state, recorder):
     else:
         print(f'Kept the existing {args.map} specialist (lap {format_trial(ref)}, {ref.get("run_dir")}): '
               'it is faster.')
+    save_progress_graph(run_dir)
+
+
+def save_progress_graph(run_dir):
+    """@brief Draw plots/progress.png from history.csv. A missing matplotlib or a plotting
+    error is reported and skipped: the run's data is already saved either way."""
+    try:
+        from plot_run import make_plots
+        out = make_plots(run_dir)
+        if out:
+            print(f'Progress graph: {os.path.join(out, "progress.png")}')
+    except ImportError:
+        print('Progress graph skipped: matplotlib is not installed (pip install matplotlib). '
+              f'Make it later with: python plot_run.py {run_dir}')
+    except Exception as e:  # noqa: BLE001, a plot must never cost the run its summary
+        print(f'Progress graph failed ({type(e).__name__}: {e}). Try: python plot_run.py {run_dir}')
 
 
 # ----------------------------------------------------------------------------- entry point

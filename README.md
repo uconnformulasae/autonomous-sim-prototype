@@ -193,6 +193,18 @@ Everything is saved after every generation in `genetic_sim/runs/single_<map>_<ti
 | `history.csv` | One row per generation: best, means, crash rate, sigma, races per second |
 | `improvements.csv`, `improvements/` | Every new best ever, with its weights |
 | `summary.json` | Totals for the run, written when training stops |
+| `plots/progress.png` | The progress graph (below), drawn when training stops |
+
+**Progress graph.** When training stops, including with Ctrl+C, `plots/progress.png` shows the best car of each generation. The x-axis is the generation, and there are two lines:
+
+- **Blue** (left axis): the % of the lap the best car completed, for the generations before any car finishes. It climbs to 100% at the generation of the first lap and stops there.
+- **Orange** (right axis): the best lap time from that generation on, stepping down as faster cars appear.
+
+The lines never share a generation, which matches what the console shows. A dashed line marks the first lap, and the first and best laps are labelled. If the first lap happens in generation 0, only the lap-time line is drawn; if no car has lapped yet, only the completion line is drawn. The graph needs matplotlib (`pip install matplotlib`). Without it, training is unaffected and the console says how to make the graph later. Remake it for any single-track run, finished or still running:
+
+```
+python genetic_sim/plot_run.py genetic_sim/runs/single_Budapest_<timestamp>
+```
 
 **Specialist lap times and the general model.** When `train_map.py` finishes, its best car runs a standard **time trial**: one **standing-start lap**, alone, from rest on the start pose. The timer starts at the launch and stops when the car crosses the line again (or the car crashes, or runs out of time: one lap at 4 m/s). Every lap time in the project is measured this way. If that lap beats the track's current reference, the car becomes the track's **specialist**, saved in `genetic_sim/runs/specialists/` (`specialists.json` plus the weights). A slower run never replaces a faster reference. By default specialist races last long enough for one lap at 5 m/s (`max_time: 'auto'`), so the car learns the whole lap it is timed on.
 
@@ -221,6 +233,39 @@ python genetic_sim/clip.py genetic_sim/runs/single_Budapest_<timestamp>/best_run
 python genetic_sim/clip.py genetic_sim/runs/genetic_<timestamp>/best.npz --track Budapest          # record from any weights
 ```
 
+**Head-to-head.** Give `clip.py` several weights files with `--track` and they race each other at once, on top of each other (ghost cars, so they can't collide). `--names` labels them; each car keeps its own colour (orange, light blue, pink, green, in order), with a line in that colour under the title showing its progress, speed and lap time, and at the end who won and by how much. The nets need the same layer sizes.
+
+```
+python genetic_sim/clip.py genetic_sim/runs/general_20261130_215836/best.npz genetic_sim/runs/single_BrandsHatch_20261130_194653/best.npz --track BrandsHatch --names John baseline --wait
+```
+
+Add `--solo` to race them one at a time instead, in the order given: each car runs alone in its own colour, and with `--wait` the next one waits on its grid. Between races, SPACE brings up the next grid and SPACE again starts it.
+
+```
+python genetic_sim/clip.py genetic_sim/runs/general_20261130_215836/improvements/gen_00196.npz genetic_sim/runs/single_BrandsHatch_20261130_194653/best.npz --track BrandsHatch --names John "super john" --solo --wait
+```
+
+**Demo races.** `demo.py` replays many cars of one generation racing together in the sim window, which shows how a run improved. By default it plays two races of your latest `train_map.py` run, one after the other: the 20 best cars of generation 0 (random nets that scatter and crash) and the 20 best of generation 50 (a pack of close copies of the best car going round).
+
+Pick the generations with `--gens`, or set your usual choice in `get_demo_config()` in `config.py` (`gens`, `cars`, `pick`, `speed`, `wait`, and `run`). A generation can be a number, a name, or a range:
+
+```
+python genetic_sim/demo.py --list                            # the run's key generations, to choose from
+python genetic_sim/demo.py --gens 0 50 200                   # these generations, in this order
+python genetic_sim/demo.py --gens 0 first-lap best last      # by name
+python genetic_sim/demo.py --gens 0:last:50                  # 0, 50, 100, ... and the last (both ends included)
+python genetic_sim/demo.py single_BrandsHatch_<timestamp>    # another run: its name in runs/, or a path
+python genetic_sim/demo.py --cars 30 --pick sample           # 30 cars of each, as created, not the best
+```
+
+`first-lap` is the first generation in which a car finished the lap, `best` is the generation that produced the run's best car, and `last` is the last one. `--list` prints every generation that produced a new best car, with its lap time (or how far round it got), how many cars of that generation finished or crashed, and which generations the names stand for.
+
+Each race waits on its starting grid until you press SPACE, so you can start a screen recorder (OBS, say) first; `--no-wait` starts straight away. The camera follows the cars still racing. Scroll or drag to take it over, and press C to give it back. Racing cars are purple and the leader is orange; a car that finishes the lap turns green, and a crashed car turns grey where it hit. The top of the window shows the generation, the race clock, how many cars are racing, finished and crashed, and at the end the result.
+
+The races are saved as clips in the run's `demo/` folder (`gen000.npz`, `gen050.npz`, ...), with a csv per race listing each car's rank in its generation, fitness, outcome and lap time. Choosing a generation whose clip is already saved (same number of cars and pick) replays it straight away instead of racing it again, so trying different sets only races the new generations; `--fresh` races them all again. `--speed 2` doubles the playback speed, and `--no-play` saves the clips without opening the window. `clip.py` also replays saved clips, several at once: `python genetic_sim/clip.py <run>/demo/gen000.npz <run>/demo/gen050.npz --wait`.
+
+The cars are the exact cars from training; nothing is retrained. Training uses the same amount of randomness every generation whatever the results, so `demo.py` rebuilds any generation from the run's `config.json`, `history.csv` and `improvements/` folder. It then races the whole generation and checks it against that generation's row in `history.csv`; the console says whether it matches exactly. Most of a generation is bad copies of the best car, so 20 random cars (`--pick sample`) mostly crash early, even late in a run.
+
 ### Everything is saved in the run folder
 
 You never need to keep the terminal open or scroll back. Every script writes what it prints
@@ -232,11 +277,12 @@ it is complete even after Ctrl+C:
 |---|---|
 | `run.py` | `runs/genetic_<timestamp>/console.txt`, plus `lap_comparison.txt/.csv` |
 | `run.py --grid` | `runs/gridsearch_<timestamp>/console.txt` |
-| `train_map.py` | `runs/single_<map>_<timestamp>/console.txt` (a resumed run appends under a new header) |
+| `train_map.py` | `runs/single_<map>_<timestamp>/console.txt` (a resumed run appends under a new header), plus `plots/progress.png` |
 | `testing_env.py` | `runs/<map>_<timestamp>/console.txt` |
 | `replay.py` | `replay_<name>_<timestamp>.txt` beside the weights (with the `.csv`) |
 | `benchmark.py` | `lap_comparison_<timestamp>.txt/.csv` and `..._console.txt` beside the weights |
 | `fast_sim.py --verify` | `runs/verify_<timestamp>/console.txt` |
+| `demo.py` | `runs/single_<map>_<timestamp>/demo/console.txt`, plus the race clips and their csvs |
 | `clip.py --gif out.gif` | `out.txt` beside the gif |
 
 ## Documentation
@@ -271,4 +317,4 @@ You can also double-click `index.html` in Finder or File Explorer. If search or 
 | `No module named 'gym'` / `f110_gym` | The environment is not active, or `pip install -e .` was not run from the repository root. |
 | Folder `gym_env` already exists and has `bin/` instead of `Scripts/` | It was made on Linux/macOS (or WSL). It cannot run on Windows; use another folder name. |
 | macOS (Big Sur+) with rendering on: `ImportError: Can't find framework /System/Library/Frameworks/OpenGL.framework` | Run `pip install pyglet==1.5.20`. |
-| `f110-gym requires pyglet<1.5, but you have pyglet 1.5.20` | Safe to ignore; the environment should still work. |
+| `f110-gym requires pyglet<1.5, but you have pyglet 1.5.20` | Safe to ignore; the environment should still work. |

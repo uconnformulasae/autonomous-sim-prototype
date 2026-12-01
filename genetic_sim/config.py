@@ -96,6 +96,36 @@ def get_single_map_config():
     }
 
 
+def get_demo_config():
+    """@brief Settings for demo.py: which generations of a train_map.py run to replay together
+    in the sim window. Options on the command line override these.
+
+    @return dict Settings keyed by name:
+        - run: run folder, or just its name in runs/ (None: the run trained most recently)
+        - gens: generations to replay, in this order. Each entry is a generation number,
+          a name, or a range:
+              'first-lap'   the first generation in which a car finished the lap
+              'best'        the generation that produced the run's best car
+              'last'        the run's last generation
+              '0:last:50'   START:END:STEP, both ends included (here 0, 50, 100, ... and the last);
+                            START:END is every generation in between
+          `python demo.py --list` shows a run's key generations to choose from.
+        - cars: cars per race
+        - pick: 'best' (the generation's best cars) or 'sample' (its first cars as created,
+          mostly bad copies of the best car)
+        - speed: playback speed (1.0: real time)
+        - wait: each race waits on its starting grid for SPACE (handy when screen recording)
+    """
+    return {
+        'run': None,
+        'gens': [0, 50],
+        'cars': 20,
+        'pick': 'best',
+        'speed': 1.0,
+        'wait': True,
+    }
+
+
 def get_grid():
     """@brief Values that `python run.py --grid` tries for each setting.
 

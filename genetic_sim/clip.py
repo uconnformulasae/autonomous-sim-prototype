@@ -1,6 +1,7 @@
 """
 @file clip.py
-@brief Record, render and replay one car's run on one track (the "clip" of a best run).
+@brief Record, render and replay runs on one track: one car (the "clip" of a best
+run) or many racing together (a race clip, as demo.py makes).
 
 A clip is the car's run saved step by step, so it can be watched again
 without the weights or re-simulating anything:
@@ -13,16 +14,27 @@ without the weights or re-simulating anything:
         track, map_path, start_pose, max_time, hidden, params   to re-simulate it
         crashed, fitness, progress_pct, distance_m, lap_times_s   the run's stats
 
-The recording drives the car with exactly the same steps as race() in
+A race clip holds the same per-step fields for every car, as (steps, cars) arrays,
+plus each car's alive flag and progress at every step, per-car results, and
+optionally a name per car (a head-to-head).
+
+The recording drives the cars with exactly the same steps as race() in
 testing_env.py, and the sim is deterministic, so a clip is the very run that
-was scored in training (record_run() checks this when given the expected score).
+was scored in training.
 
     python clip.py runs/<run>/best_run.npz                 # play it in the sim window
     python clip.py runs/<run>/best_run.npz --speed 3       # three times real time
     python clip.py runs/<run>/best_run.npz --gif out.gif   # export an animated GIF (+ PNG)
     python clip.py runs/<run>/best.npz --track Budapest    # record a clip from weights, then play it
+    python clip.py runs/<run>/demo/gen000.npz runs/<run>/demo/gen050.npz --wait   # race clips, in turn
+    python clip.py runs/a/best.npz runs/b/best.npz --track BrandsHatch --names John baseline --wait
+                                                           # head-to-head: the nets race each other at once
+    python clip.py runs/a/best.npz runs/b/best.npz --track BrandsHatch --names John "super john" --solo --wait
+                                                           # the same nets, each alone, one after the other
 
-In the window: scroll to zoom, drag to pan, close the window to stop.
+The window is the same one live races use (testing_env.add_race_view): the camera
+keeps every car still racing in view; scroll or drag to take it over, C to give it
+back. With --wait each race starts when you press SPACE. Close the window to stop.
 """
 
 import argparse
@@ -38,16 +50,90 @@ from f110_gym.envs.base_classes import RaceCar
 from nn_controller import SPEED_MAX, BatchPlanner, NNController, load_tracks
 from fast_sim import make_env
 from scoring import ScoreKeeper, centerline
-from testing_env import TIMESTEP, best_from_saved, is_window_closed, make_ghost_env
+from testing_env import NAMED_COLOURS, TIMESTEP, add_race_view, best_from_saved, is_window_closed, make_ghost_env
 
 
 # ----------------------------------------------------------------------------- recording
 
-def record_run(params, hidden, track, all_tracks, max_steps, env=None, fast=False):
-    """@brief Drive one car on one track and record every step.
+def record_race(params, hidden, track, all_tracks, max_steps, env=None, fast=False, title='', names=None,
+                colours=None):
+    """@brief Race cars together on one track and record every car at every step.
 
-    Mirrors testing_env.race() step for step (same reset, planner, scorer and
-    loop), so the result equals the one that car got in training.
+    Mirrors testing_env.race() step for step (same reset, planner, scorer and loop),
+    so each car's result equals the one it got in training. The cars are ghosts, as
+    in training: they can't touch or see each other.
+
+    @param params     Array (cars, P) of flat weight vectors.
+    @param hidden     Hidden layer sizes.
+    @param track      Track name.
+    @param all_tracks Result of load_tracks().
+    @param max_steps  Step limit.
+    @param env        Optional env for this track with as many cars, to reuse.
+    @param fast       Build the env with fast_sim (bit-identical to the gym env) when env is None.
+    @param title      Line shown above the status when the race is played back.
+    @param names      Optional name per car: playback then gives each car its own colour
+                      and a line with its name (a head-to-head).
+    @param colours    RGB per named car (default: NAMED_COLOURS in order).
+    @return tuple (race clip dict, result dicts, env). The clip has t (steps,); x, y, theta,
+            speed, steer, cmd_speed, progress, alive (steps, cars); per car fitness,
+            crashed, progress_pct, distance_m, lap_time_s (NaN: no lap); and names and colours
+            if names are given.
+    """
+    params = np.atleast_2d(params)
+    n = len(params)
+    map_path, start_pose = all_tracks[track]
+    if env is None:
+        env = make_env(map_path, n, fast)
+    controllers = []
+    for p in params:
+        c = NNController(hidden=hidden)
+        c.net.set_params(p)
+        controllers.append(c)
+
+    RaceCar.scan_simulator = env.unwrapped.scan_simulator  # this env's map; see make_ghost_env
+    obs, _, _, _ = env.reset(np.array([start_pose] * n))
+    planner = BatchPlanner(controllers)
+    scorer = ScoreKeeper(n, obs, TIMESTEP, max_steps * TIMESTEP, centerline(map_path, start_pose))
+    alive = scorer.alive
+
+    def row(actions):
+        return (obs['poses_x'].copy(), obs['poses_y'].copy(), obs['poses_theta'].copy(),
+                np.asarray(obs['linear_vels_x'], dtype=np.float64).copy(), actions[:, 0].copy(),
+                actions[:, 1].copy(), scorer.progress.copy(), alive.copy())
+
+    t, rows = [0.0], [row(np.zeros((n, 2)))]
+    sim_time, steps = 0.0, 0
+    while alive.any() and steps < max_steps:
+        actions = planner.plan(obs, alive)
+        obs, step_reward, _, _ = env.step(actions)
+        sim_time += step_reward
+        steps += 1
+        scorer.step(obs, sim_time)
+        t.append(sim_time)
+        rows.append(row(actions))
+
+    results = scorer.results(obs, sim_time)
+    cols = [np.array(c) for c in zip(*rows)]
+    race = dict(zip(('x', 'y', 'theta', 'speed', 'steer', 'cmd_speed', 'progress', 'alive'), cols))
+    race.update({
+        't': np.array(t), 'track': track, 'map_path': map_path, 'start_pose': np.array(start_pose),
+        'max_time': max_steps * TIMESTEP, 'hidden': np.array(hidden), 'params': params,
+        'length': scorer.line.length, 'title': title,
+        'fitness': np.array([r['fitness'] for r in results]),
+        'crashed': np.array([r['crashed'] for r in results]),
+        'progress_pct': np.array([r['progress_pct'] for r in results]),
+        'distance_m': np.array([r['distance_m'] for r in results]),
+        'lap_time_s': np.array([np.nan if r['lap_time_s'] is None else r['lap_time_s'] for r in results]),
+    })
+    if names is not None:
+        race['names'] = np.array(names)
+        race['colours'] = np.array(colours if colours is not None else
+                                   [NAMED_COLOURS[i % len(NAMED_COLOURS)] for i in range(n)], dtype=np.uint8)
+    return race, results, env
+
+
+def record_run(params, hidden, track, all_tracks, max_steps, env=None, fast=False):
+    """@brief Drive one car on one track and record every step (the clip of a best run).
 
     @param params     Flat weight vector.
     @param hidden     Hidden layer sizes.
@@ -58,45 +144,21 @@ def record_run(params, hidden, track, all_tracks, max_steps, env=None, fast=Fals
     @param fast       Build the env with fast_sim (bit-identical to the gym env) when env is None.
     @return tuple (clip dict, result dict, env).
     """
-    map_path, start_pose = all_tracks[track]
-    if env is None:
-        env = make_env(map_path, 1, fast)
-    c = NNController(hidden=hidden)
-    c.net.set_params(params)
-
-    RaceCar.scan_simulator = env.unwrapped.scan_simulator  # this env's map; see make_ghost_env
-    obs, _, _, _ = env.reset(np.array([start_pose]))
-    planner = BatchPlanner([c])
-    scorer = ScoreKeeper(1, obs, TIMESTEP, max_steps * TIMESTEP, centerline(map_path, start_pose))
-    alive = scorer.alive
-
-    rows = [(0.0, obs['poses_x'][0], obs['poses_y'][0], obs['poses_theta'][0],
-             obs['linear_vels_x'][0], 0.0, 0.0, 0)]
-    sim_time, steps = 0.0, 0
-    while alive.any() and steps < max_steps:
-        actions = planner.plan(obs, alive)
-        obs, step_reward, _, _ = env.step(actions)
-        sim_time += step_reward
-        steps += 1
-        scorer.step(obs, sim_time)
-        rows.append((sim_time, obs['poses_x'][0], obs['poses_y'][0], obs['poses_theta'][0],
-                     obs['linear_vels_x'][0], actions[0, 0], actions[0, 1], int(obs['lap_counts'][0])))
-
-    (result,) = scorer.results(obs, sim_time)
-    arr = np.array(rows, dtype=np.float64)
+    race, (result,), env = record_race(np.asarray(params)[None, :], hidden, track, all_tracks,
+                                       max_steps, env=env, fast=fast)
+    t = race['t']
     # Lap done as the scorer judged it: 0 until the lap is complete, then 1.
     lap_times = np.array([] if result['lap_time_s'] is None else [result['lap_time_s']])
-    lap = (arr[:, 0] >= result['lap_time_s'] - 1e-9).astype(int) if len(lap_times) else np.zeros(len(arr), int)
+    lap = (t >= result['lap_time_s'] - 1e-9).astype(int) if len(lap_times) else np.zeros(len(t), int)
     clip = {
-        't': arr[:, 0], 'x': arr[:, 1], 'y': arr[:, 2], 'theta': arr[:, 3],
-        'speed': arr[:, 4], 'steer': arr[:, 5], 'cmd_speed': arr[:, 6], 'lap': lap,
-        'track': track, 'map_path': map_path, 'start_pose': np.array(start_pose),
-        'max_time': max_steps * TIMESTEP, 'hidden': np.array(hidden), 'params': np.asarray(params),
-        'crashed': result['crashed'], 'fitness': result['fitness'], 'progress_pct': result['progress_pct'],
-        'distance_m': result['distance_m'], 'lap_times_s': lap_times,
+        't': t, **{k: race[k][:, 0] for k in ('x', 'y', 'theta', 'speed', 'steer', 'cmd_speed', 'progress')},
+        'lap': lap, 'track': track, 'map_path': race['map_path'], 'start_pose': race['start_pose'],
+        'max_time': race['max_time'], 'hidden': race['hidden'], 'params': np.asarray(params),
+        'length': race['length'], 'crashed': result['crashed'], 'fitness': result['fitness'],
+        'progress_pct': result['progress_pct'], 'distance_m': result['distance_m'], 'lap_times_s': lap_times,
     }
     result = {**result, 'lap_times_s': [round(float(x), 3) for x in lap_times],
-              'max_speed_mps': round(float(np.abs(arr[:, 4]).max()), 3),
+              'max_speed_mps': round(float(np.abs(clip['speed']).max()), 3),
               'mean_speed_mps': round(result['distance_m'] / max(result['sim_time_s'], 1e-9), 3)}
     return clip, result, env
 
@@ -120,14 +182,18 @@ def load_clip(path):
     """
     data = np.load(path, allow_pickle=False)
     clip = {k: data[k] for k in data.files}
-    for k in ('track', 'map_path'):
-        clip[k] = str(clip[k])
+    for k in ('track', 'map_path', 'title', 'pick'):
+        if k in clip:
+            clip[k] = str(clip[k])
+    if 'gen' in clip:  # race clips from demo.py
+        clip['gen'] = int(clip['gen'])
+    if 'names' in clip:  # head-to-head clips
+        clip['names'] = [str(name) for name in clip['names']]
     if not os.path.exists(clip['map_path'] + '.yaml'):  # project moved: find the map by track name
         clip['map_path'] = load_tracks()[clip['track']][0]
-    for k in ('max_time', 'fitness', 'progress_pct', 'distance_m'):
-        if k in clip:  # clips from older versions have score / race_score instead
-            clip[k] = float(clip[k])
-    clip['crashed'] = bool(clip['crashed'])
+    for k in ('max_time', 'length', 'fitness', 'progress_pct', 'distance_m', 'crashed'):
+        if k in clip and clip[k].ndim == 0:  # one car (best_run.npz); race clips keep one per car.
+            clip[k] = bool(clip[k]) if k == 'crashed' else float(clip[k])  # Old clips may lack some.
     return clip
 
 
@@ -287,90 +353,233 @@ def render_gif(clip, gif_path, fps=20, speed=2.0, width=800, png_path=None, titl
 
 # ----------------------------------------------------------------------------- live playback
 
-def play(clip, speed=1.0, hold=True):
-    """@brief Play a clip in the f110 sim window (no physics: the recorded poses are drawn).
+def as_race(clip):
+    """@brief A clip of one car (best_run.npz) or a race clip, as race arrays for playback.
 
-    @param clip  Dict from record_run() / load_clip().
+    @return dict: t (steps,); x, y, theta, speed, alive (steps, cars); progress (steps, cars)
+            or None (clips from older versions); lap_time (cars,), NaN if no lap; stop (cars,),
+            the step each car stopped at; length, map_path, track, title; names (cars,) and
+            colours (cars, 3), or None.
+    """
+    if np.ndim(clip['x']) == 2:
+        race = {k: clip[k] for k in ('t', 'x', 'y', 'theta', 'speed', 'alive', 'progress')}
+        race['lap_time'] = np.asarray(clip['lap_time_s'], dtype=np.float64)
+        title = clip.get('title', '')
+    else:  # one car: its recording ends when it stops
+        race = {k: np.asarray(clip[k])[:, None] for k in ('t', 'x', 'y', 'theta', 'speed')}
+        race['t'] = np.asarray(clip['t'])
+        race['progress'] = np.asarray(clip['progress'])[:, None] if 'progress' in clip else None
+        laps = clip['lap_times_s']
+        race['lap_time'] = np.array([laps[0] if len(laps) else np.nan])
+        alive = np.ones((len(race['t']), 1), dtype=bool)
+        alive[-1] = not (clip['crashed'] or len(laps))
+        race['alive'] = alive
+        title = clip['track']
+    alive = race['alive']
+    race['stop'] = np.where(alive.all(axis=0), len(alive) - 1, np.argmin(alive, axis=0))
+    race['length'] = float(clip['length']) if 'length' in clip else \
+        centerline(clip['map_path'], tuple(clip['start_pose'])).length
+    race.update(map_path=clip['map_path'], track=clip['track'], title=title,
+                names=list(clip['names']) if 'names' in clip else None, colours=clip.get('colours'))
+    return race
+
+
+def summary(race):
+    """@brief One line on how a race ended."""
+    lapped = ~np.isnan(race['lap_time'])
+    n = len(lapped)
+    if race.get('names'):
+        return head_to_head(race)
+    if n == 1:
+        return (f'LAP {race["lap_time"][0]:.2f} s' if lapped[0] else
+                'crashed' if not race['alive'][-1, 0] else 'out of time')
+    if not lapped.any():
+        best = '' if race['progress'] is None else \
+            f': the furthest got {100 * race["progress"][-1].max() / race["length"]:.0f}% of the way round'
+        return f'none of the {n} finished the lap{best}'
+    return f'{int(lapped.sum())} of {n} finished the lap, the fastest in {np.nanmin(race["lap_time"]):.2f} s'
+
+
+def head_to_head(race):
+    """@brief Who won a race of named cars, and how each did, e.g.
+    'baseline wins by 22.39 s: John lap 49.14 s, baseline lap 26.75 s' ('John lap 36.08 s' alone)."""
+    names, lap = race['names'], race['lap_time']
+    last = race['alive'][-1]
+    pct = None if race['progress'] is None else 100 * race['progress'][-1] / race['length']
+
+    def how(i):
+        if not np.isnan(lap[i]):
+            return f'lap {lap[i]:.2f} s'
+        where = '' if pct is None else f' at {np.floor(pct[i]):.0f}%'
+        return ('out of time' if last[i] else 'crashed') + where
+
+    if len(names) == 1:
+        return f'{names[0]} {how(0)}'
+    lapped = np.flatnonzero(~np.isnan(lap))
+    if len(lapped):
+        order = lapped[np.argsort(lap[lapped], kind='stable')]
+        if len(order) == 1:
+            win = f'{names[order[0]]} wins, the only one to finish the lap'
+        elif lap[order[1]] == lap[order[0]]:
+            win = 'a dead heat'
+        else:
+            win = f'{names[order[0]]} wins by {lap[order[1]] - lap[order[0]]:.2f} s'
+    elif pct is not None:
+        win = f'{names[int(np.argmax(pct))]} wins, getting furthest round'
+    else:
+        win = 'no one finished the lap'
+    return win + ': ' + ', '.join(f'{name} {how(i)}' for i, name in enumerate(names))
+
+
+def play(clips, speed=1.0, hold=True, wait=False):
+    """@brief Play clips in the f110 sim window, one after another, in real time.
+
+    No physics: the recorded poses are drawn. A clip can hold one car or many; clips
+    played together must share a track and a number of cars. Cars that stopped
+    (crashed or finished) stay where they stopped.
+
+    @param clips One clip, or a list (from record_run() / record_race() / load_clip()).
     @param speed Playback speed (1.0: real time).
     @param hold  Keep the window open at the end until it is closed.
+    @param wait  Start each race only when SPACE is pressed (handy when screen recording).
     """
-    env = make_ghost_env(clip['map_path'], 1)
-    i_ref = {'i': 0}
+    races = [as_race(c) for c in (clips if isinstance(clips, (list, tuple)) else [clips])]
+    n, map_path = races[0]['x'].shape[1], races[0]['map_path']
+    if any(r['x'].shape[1] != n or r['map_path'] != map_path for r in races):
+        raise ValueError('clips played together need the same track and number of cars')
+    env = make_ghost_env(map_path, n)
+    add_race_view(env)
+    keys = {'space': False}
 
-    def follow(e):
-        i = i_ref['i']
-        x = e.cars[0].vertices[::2]
-        y = e.cars[0].vertices[1::2]
-        top, bottom, left, right = max(y), min(y), min(x), max(x)
-        e.score_label.text = (f'{clip["track"]}  t {clip["t"][i]:6.2f}s  speed {abs(clip["speed"][i]):4.1f} m/s  '
-                              + _lap_text(clip, i))
-        e.score_label.x = left
-        e.score_label.y = top - 700
-        e.left, e.right = left - 800, right + 800
-        e.top, e.bottom = top + 800, bottom - 800
+    def on_key_press(symbol, modifiers):
+        from pyglet.window import key
+        if symbol == key.SPACE:
+            keys['space'] = True
 
-    env.add_render_callback(follow)
-    lap_counts = np.zeros(1)
-    start = time.time()
-    i, n = 0, len(clip['t'])
+    def show(race, i, note='', snap=False):
+        """Draw step i: cars that stopped are drawn where they stopped."""
+        j = np.minimum(i, race['stop'])
+        cars = np.arange(n)
+        alive = race['alive'][i]
+        lapped = ~alive & ~np.isnan(race['lap_time'])
+        env.unwrapped.render_obs = {'ego_idx': 0, 'poses_x': race['x'][j, cars], 'poses_y': race['y'][j, cars],
+                          'poses_theta': race['theta'][j, cars], 'lap_times': race['t'][i:i + 1],
+                          'lap_counts': lapped.astype(float)}
+        env.unwrapped.view = {
+            'alive': alive, 'time': race['t'][i], 'length': race['length'], 'title': race['title'],
+            'progress': None if race['progress'] is None else race['progress'][j, cars],
+            'lap_time': np.where(lapped, race['lap_time'], np.nan), 'speed': race['speed'][j, cars],
+            'note': note, 'snap': snap, 'names': race['names'], 'colours': race['colours']}
+        env.render(mode='human')
+        if env.unwrapped.renderer is not None and not keys.get('hooked'):
+            env.unwrapped.renderer.push_handlers(on_key_press=on_key_press)
+            keys['hooked'] = True
+
+    def result(race):
+        """The result line under the status; a lone named car's own line already says it."""
+        return '' if race['names'] and len(race['names']) == 1 else summary(race)
+
+    def pause(race, i, note):
+        keys['space'] = False
+        while not keys['space']:
+            show(race, i, note)
+
     try:
-        while i < n:
-            # Skip ahead to the step that matches the wall clock, so playback keeps real speed.
-            target = (time.time() - start) * speed
-            i = min(int(np.searchsorted(clip['t'], target)), n - 1)
-            i_ref['i'] = i
-            lap_counts[0] = clip['lap'][i]
-            env.render_obs = {'ego_idx': 0, 'poses_x': clip['x'][i:i + 1], 'poses_y': clip['y'][i:i + 1],
-                              'poses_theta': clip['theta'][i:i + 1],
-                              'lap_times': clip['t'][i:i + 1], 'lap_counts': lap_counts}
-            env.render(mode='human_fast')
-            if i == n - 1:
-                break
-        outcome = 'crashed' if clip['crashed'] else 'lap done' if len(clip['lap_times_s']) else 'out of time'
-        print(f'{clip["track"]}: {outcome} at {clip["t"][-1]:.2f}s, {clip["distance_m"]:.1f} m'
-              + (f', lap time {clip["lap_times_s"][0]:.2f}s' if len(clip['lap_times_s']) else ''))
+        for k, race in enumerate(races):
+            show(race, 0, snap=True)
+            if wait:
+                pause(race, 0, '[press SPACE to start]')
+            start, i, last = time.time(), 0, len(race['t']) - 1
+            while i < last:
+                # Skip ahead to the step that matches the wall clock, so playback keeps real speed.
+                i = min(int(np.searchsorted(race['t'], (time.time() - start) * speed)), last)
+                show(race, i)
+            print(f'{race["track"]}: {summary(race)}' if race['names'] else
+                  f'{race["title"]}: {summary(race)} ({race["t"][-1]:.2f} s)')
+            if k + 1 < len(races) and wait:
+                pause(race, last, '\n'.join(filter(None, (result(race), '[press SPACE for the next race]'))))
+            elif k + 1 < len(races):
+                show(race, last, result(race))
+                time.sleep(2.0)
         if hold:
             print('Close the window to exit.')
             while True:
-                env.render(mode='human')
+                show(races[-1], len(races[-1]['t']) - 1, result(races[-1]))
     except Exception as ex:
         if not is_window_closed(ex):
             raise
 
 
+def default_name(path):
+    """@brief A car's name from its weights file: the run folder, plus the file name unless it is best.npz."""
+    folder = os.path.basename(os.path.dirname(os.path.abspath(path)))
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return folder if stem == 'best' else f'{folder}/{stem}'
+
+
 def main():
     """@brief Command-line entry point."""
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('file', help='a clip (best_run.npz) or a weights file (best.npz) with --track')
-    parser.add_argument('--track', help='track to record on, when FILE is a weights file')
-    parser.add_argument('--max-time', type=float, default=60.0, help='sim seconds when recording from weights')
+    parser.add_argument('files', nargs='+', help='clips (best_run.npz, race clips) played in turn, or '
+                        'weights files (best.npz) with --track: several race each other at once')
+    parser.add_argument('--track', help='track to record on, when the files are weights files')
+    parser.add_argument('--names', nargs='+', help='a name for each weights file, shown in the window '
+                        '(default: their run folder names)')
+    parser.add_argument('--solo', action='store_true', help='each weights file races alone, played one after '
+                        'another in the order given (default: they race each other at once)')
+    parser.add_argument('--max-time', type=float, default=90.0, help='sim seconds when recording from weights')
     parser.add_argument('--speed', type=float, default=1.0, help='playback speed (default real time)')
-    parser.add_argument('--gif', metavar='OUT', help='write an animated GIF (and OUT.png) instead of playing')
+    parser.add_argument('--wait', action='store_true', help='start each race when SPACE is pressed')
+    parser.add_argument('--gif', metavar='OUT', help='write an animated GIF (and OUT.png) of one car instead of playing')
     parser.add_argument('--fps', type=int, default=20, help='GIF frames per second')
     parser.add_argument('--width', type=int, default=800, help='GIF width in pixels')
     args = parser.parse_args()
     warnings.filterwarnings('ignore', message='Chosen integrator is RK4')
 
-    data = np.load(args.file)
-    if 'x' in data.files:
-        clip = load_clip(args.file)
-    else:
-        if not args.track:
-            parser.error('FILE is a weights file; pass --track to record a clip from it')
-        params, hidden = best_from_saved(args.file)
-        clip, result, _ = record_run(params, hidden, args.track, load_tracks(),
-                                     int(args.max_time / TIMESTEP))
+    weights = [path for path in args.files if 'x' not in np.load(path).files]
+    if weights and (len(weights) < len(args.files) or not args.track):
+        parser.error('weights files (best.npz) need --track, and cannot be mixed with clips')
+    if args.names and len(args.names) != len(weights):
+        parser.error(f'--names needs one name per weights file ({len(weights)})')
+    if args.solo and not weights:
+        parser.error('--solo is for weights files recorded with --track')
+    max_steps = int(args.max_time / TIMESTEP)
+    if not weights:
+        clips = [load_clip(path) for path in args.files]
+    elif len(weights) == 1 and not args.names and not args.solo:
+        params, hidden = best_from_saved(weights[0])
+        clip, result, _ = record_run(params, hidden, args.track, load_tracks(), max_steps)
         print(f'Recorded {args.track}: {result}')
+        clips = [clip]
+    else:
+        names = args.names or [default_name(path) for path in weights]
+        nets = [best_from_saved(path) for path in weights]
+        if not args.solo and any(hidden != nets[0][1] for _, hidden in nets):
+            parser.error('these nets have different layer sizes, so they cannot race in one batch: '
+                         + ', '.join(f'{name} {list(hidden)}' for name, (_, hidden) in zip(names, nets)))
+        tracks = load_tracks()
+        if args.solo:   # one race per net, each in the colour it would have in a head-to-head
+            clips = [record_race(params, hidden, args.track, tracks, max_steps, title=f'{args.track}  -  {name}',
+                                 names=[name], colours=[NAMED_COLOURS[k % len(NAMED_COLOURS)]])[0]
+                     for k, (name, (params, hidden)) in enumerate(zip(names, nets))]
+        else:
+            race, _, _ = record_race(np.vstack([params for params, _ in nets]), nets[0][1], args.track, tracks,
+                                     max_steps, title=f'{args.track}  -  ' + '  vs.  '.join(names), names=names)
+            clips = [race]
+        for clip in clips:
+            print(f'Recorded {args.track}: {head_to_head(as_race(clip))}')
 
     if args.gif:
+        if len(clips) != 1 or np.ndim(clips[0]['x']) != 1:
+            parser.error('--gif takes one clip of one car (best_run.npz)')
         out = args.gif if args.gif.endswith('.gif') else args.gif + '.gif'
         from runlog import attach
         attach(os.path.dirname(os.path.abspath(out)) or '.', os.path.basename(out)[:-4] + '.txt')
-        render_gif(clip, out, fps=args.fps, speed=args.speed if args.speed != 1.0 else 2.0,
+        render_gif(clips[0], out, fps=args.fps, speed=args.speed if args.speed != 1.0 else 2.0,
                    width=args.width, png_path=out[:-4] + '.png')
         print(f'Saved {out} and {out[:-4]}.png')
     else:
-        play(clip, speed=args.speed)
+        play(clips, speed=args.speed, wait=args.wait)
 
 
 if __name__ == '__main__':
