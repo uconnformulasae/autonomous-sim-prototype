@@ -1,0 +1,1 @@
+python genetic_sim/clip.py genetic_sim/runs/general_20261130_215836/improvements/gen_00196.npz genetic_sim/runs/single_BrandsHatch_20261130_194653/best.npz --track BrandsHatch --names "John" "super john" --solo --wait

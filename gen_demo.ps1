@@ -1,0 +1,1 @@
+python .\genetic_sim\demo.py .\genetic_sim\runs\single_Spielberg_20261201_132059 --gens 3 50 --cars 50
